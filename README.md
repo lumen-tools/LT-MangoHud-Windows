@@ -1,0 +1,60 @@
+# LT MangoHud Windows
+
+A SteamOS-style performance overlay for Windows, based on [MangoHud](https://github.com/flightlessmango/MangoHud).
+Pick a level from 1 to 4, the same levels as the Steam Deck's performance overlay, and the overlay appears on top of your games.
+
+**It does not inject anything into games.** The overlay is a separate, transparent, click-through window. Frame rates come from Windows performance events (ETW), the same source [PresentMon](https://github.com/GameTechDev/PresentMon) uses.
+
+## Features
+
+- **Levels 0–4**: Off, Frame rate, Horizontal bar, Extended, Detailed
+- **Show only in games** or **Show always**
+- **Tray icon**: right-click for the menu, left-click for a small settings window
+- **Start with Windows**, without a UAC prompt (scheduled task)
+- FPS and frame-time graph
+- GPU load, temperature, clocks, power and VRAM; CPU load, clock and power; RAM, battery and more
+- Values your hardware does not report are hidden automatically
+- Optional: CPU temperature via the signed [PawnIO](https://github.com/namazso/PawnIO) driver, which Setup offers only if your PC needs it
+- Clean uninstall from Windows Settings, which removes everything, including PawnIO if Setup installed it
+
+## Install
+
+1. Download `LT MangoHud Windows Setup.exe` from [Releases](../../releases/latest).
+2. Run it and follow the steps.
+3. Use the tray icon to choose a level.
+
+Requirements: Windows 10 or 11 (64-bit). The program runs as administrator, because Windows only gives frame-rate events to elevated programs.
+
+## Tested hardware
+
+> **Only tested with an NVIDIA GPU and an Intel CPU on a laptop.**
+>
+> There is no guarantee of how well it works with other components (AMD or Intel GPUs, AMD CPUs, desktop PCs). If something does not work or values are wrong, please [open an issue](../../issues) and it will be fixed.
+
+When reporting a problem, please attach `%APPDATA%\MangoHud\app.log` and a screenshot.
+
+## Known limitations
+
+- Games in **true exclusive fullscreen** cover the overlay. Borderless or windowed fullscreen works.
+- Outside of games (with "Show always"), the FPS counter shows 0.
+
+## Build
+
+Cross-compiled on Ubuntu 24.04 with MinGW-w64, Meson and NSIS:
+
+```bash
+./build.sh
+```
+
+The result is `installer/LT MangoHud Windows Setup.exe`.
+
+- `fork/` contains MangoHud-Windows with the changes for this program. The app itself is in `fork/src/app/`.
+- `installer/` contains the NSIS script and installer files.
+- The Intel Graphics Control Library header is downloaded during the build, because its license does not allow storing it here.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Based on MangoHud (© flightlessmango) and its Windows port [MangoHud-Windows](https://github.com/Leclowndu93150/MangoHud-Windows).
+Third-party components and their licenses are listed in [installer/THIRD_PARTY_NOTICES.txt](installer/THIRD_PARTY_NOTICES.txt).
+
+This project is not affiliated with MangoHud, Valve, NVIDIA, AMD or Intel.

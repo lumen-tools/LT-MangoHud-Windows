@@ -1,0 +1,1192 @@
+// LT MangoHud Windows
+// SteamOS-style MangoHud overlay for Windows without injecting into games.
+// A click-through, always-on-top window draws the HUD; frame rates come from
+// Windows' own present events (ETW), like PresentMon.
+//
+// UI: tray icon (right-click menu) + small settings window with the same
+// options: overlay level 0-4, show always / only in games, start with Windows.
+
+#include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <tlhelp32.h>
+#include <d3d11.h>
+#include <dxgi1_3.h>
+#include <dcomp.h>
+#include <initguid.h>
+#include <knownfolders.h>
+#include <string>
+#include <vector>
+#include <atomic>
+#include <thread>
+#include <mutex>
+#include <algorithm>
+#include <cstdio>
+#include <cwctype>
+#include <unordered_map>
+#include <ctime>
+#include "../net.h"
+
+#include <imgui.h>
+#include <implot.h>
+#include "imgui_impl_dx11.h"
+#include "../overlay.h"
+#include "../overlay_params.h"
+#include "../hud_elements.h"
+#include "../notify.h"
+#include "../cpu.h"
+#include "../gpu.h"
+#include "lt_etw.h"
+
+extern overlay_params* _params;
+extern uint32_t get_device_id_dxgi();
+extern void init_spdlog();
+extern double fps;
+extern float frametime;
+
+#define APP_NAME    L"LT MangoHud Windows"
+#define WND_CLASS   L"LTMangoHudWindowsTray"
+#define UI_CLASS    L"LTMangoHudWindowsSettings"
+#define OVL_CLASS   L"LTMangoHudWindowsOverlay"
+#define REG_KEY     L"Software\\LT MangoHud Windows"
+#define RUN_KEY     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+#define RUN_VALUE   L"LT MangoHud Windows"
+#define WM_TRAY     (WM_APP + 1)
+#define WM_APP_EXIT (WM_APP + 2)   // sent by "--quit" (uninstaller)
+#define WM_APP_ETW  (WM_APP + 3)   // overlay thread reports ETW status
+#define ID_TRAY     1
+#define IDI_APP     101
+
+enum { MODE_GAMES = 0, MODE_ALWAYS = 1 };
+
+enum {
+    IDM_LEVEL0 = 1000, IDM_LEVEL1, IDM_LEVEL2, IDM_LEVEL3, IDM_LEVEL4,
+    IDM_MODE_GAMES = 1050, IDM_MODE_ALWAYS,
+    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT,
+    IDC_RADIO0 = 2000, IDC_RADIO1, IDC_RADIO2, IDC_RADIO3, IDC_RADIO4,
+    IDC_MODE_GAMES = 2050, IDC_MODE_ALWAYS,
+    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2,
+};
+
+static const wchar_t* kLevelNames[5] = {
+    L"Off",
+    L"Level 1 – Frame rate",
+    L"Level 2 – Horizontal bar",
+    L"Level 3 – Extended",
+    L"Level 4 – Detailed",
+};
+static const wchar_t* kModeNames[2] = {
+    L"Show only in games",
+    L"Show always",
+};
+
+static HINSTANCE g_inst;
+static HWND g_msgwnd, g_ui;
+static HFONT g_font, g_font_bold;
+static UINT g_taskbar_created;
+static std::wstring g_cfg_dir;
+static std::atomic<int> g_level{2};
+static std::atomic<int> g_mode{MODE_GAMES};
+static std::atomic<bool> g_quit{false};
+static DWORD g_overlay_tid = 0;
+static std::thread g_overlay_thread;
+static bool g_etw_warned = false;
+
+// ===========================================================================
+// Helpers
+// ===========================================================================
+static std::wstring known_folder(REFKNOWNFOLDERID id)
+{
+    PWSTR p = nullptr;
+    std::wstring s;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p)) && p) s = p;
+    CoTaskMemFree(p);
+    return s;
+}
+
+static std::mutex g_log_mtx;
+static void log_line(const wchar_t* fmt, ...)
+{
+    std::lock_guard<std::mutex> lk(g_log_mtx);
+    if (g_cfg_dir.empty()) return;
+    std::wstring path = g_cfg_dir + L"\\app.log";
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) && fad.nFileSizeLow > 256 * 1024)
+        DeleteFileW(path.c_str());
+    FILE* f = _wfopen(path.c_str(), L"a, ccs=UTF-8");
+    if (!f) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    fwprintf(f, L"%04d-%02d-%02d %02d:%02d:%02d ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    va_list ap; va_start(ap, fmt); vfwprintf(f, fmt, ap); va_end(ap);
+    fputwc(L'\n', f);
+    fclose(f);
+}
+
+static bool write_text_file(const std::wstring& path, const std::string& data)
+{
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    BOOL ok = WriteFile(h, data.data(), (DWORD)data.size(), &w, nullptr);
+    CloseHandle(h);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
+static DWORD reg_dword(const wchar_t* name, DWORD def)
+{
+    DWORD v = def, sz = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, REG_KEY, name, RRF_RT_REG_DWORD, nullptr, &v, &sz) != ERROR_SUCCESS)
+        return def;
+    return v;
+}
+
+static void set_reg_dword(const wchar_t* name, DWORD v)
+{
+    RegSetKeyValueW(HKEY_CURRENT_USER, REG_KEY, name, REG_DWORD, &v, sizeof(v));
+}
+
+// Autostart is a scheduled task created by Setup (runs elevated at logon,
+// without a UAC prompt). We only enable/disable it.
+#define TASK_NAME L"LT MangoHud Windows"
+
+static bool autostart_enabled()
+{
+    return reg_dword(L"Autostart", 1) != 0;
+}
+
+static void run_hidden(const std::wstring& cmdline)
+{
+    std::vector<wchar_t> buf(cmdline.begin(), cmdline.end());
+    buf.push_back(0);
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 10000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+static void set_autostart(bool on)
+{
+    set_reg_dword(L"Autostart", on ? 1 : 0);
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    run_hidden(L"\"" + std::wstring(sys) + L"\\schtasks.exe\" /Change /TN \"" TASK_NAME L"\" " +
+               (on ? L"/ENABLE" : L"/DISABLE"));
+}
+
+static int font_size_for_screen()
+{
+    // Steam Deck: 24 px at 800 p. Scale up on bigger screens so it stays readable.
+    int h = GetSystemMetrics(SM_CYSCREEN);
+    if (h <= 1080) return 24;
+    int fs = (int)(24.0 * h / 1080.0 + 0.5);
+    return fs > 64 ? 64 : fs;
+}
+
+extern bool cpu_power_supported();
+extern bool cpu_temp_supported();
+extern bool cpu_power_supported_without_driver();
+#include "../win/lt_pawnio.h"
+
+// Show one GPU like the Steam Deck: on PCs with an integrated and a dedicated
+// GPU, pick the one with the most dedicated video memory (the gaming GPU).
+// Index matches MangoHud's GPU list (same DXGI order, software adapter skipped).
+static int pick_gpu_index(int& count)
+{
+    count = 0;
+    int best = 0;
+    SIZE_T best_mem = 0;
+    IDXGIFactory1* f = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f)) || !f) return 0;
+    IDXGIAdapter1* a = nullptr;
+    for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+        DXGI_ADAPTER_DESC1 d;
+        if (SUCCEEDED(a->GetDesc1(&d)) && !(d.VendorId == 0x1414 && d.DeviceId == 0x008c)) {
+            if (d.DedicatedVideoMemory > best_mem) { best_mem = d.DedicatedVideoMemory; best = count; }
+            count++;
+        }
+        a->Release();
+    }
+    f->Release();
+    return best;
+}
+
+// Config lines that hide values this PC does not report (they would always
+// read 0). Filled in by the overlay thread once the sensors are known.
+static std::mutex g_cfg_mtx;
+static std::string g_hide_lines =
+    "gpu_fan=0\ngpu_junction_temp=0\ngpu_voltage=0\ngpu_mem_temp=0\nram_temp=0\ncpu_temp=0\n";
+static std::string g_last_cfg;
+static int g_gpu_count = -1, g_gpu_index = 0;
+
+// Rebuilds g_hide_lines from what the hardware reports. Overlay thread only.
+static bool update_hide_lines()
+{
+    std::string h;
+    if (gpus && !gpus->available_gpus.empty()) {
+        size_t idx = (size_t)g_gpu_index < gpus->available_gpus.size() ? (size_t)g_gpu_index : 0;
+        auto& g = gpus->available_gpus[idx];
+        // Hide when known to be unsupported ...
+        if (g->cap(LT_CAP_TEMP) < 0)       h += "gpu_temp=0\n";
+        if (g->cap(LT_CAP_POWER) < 0)      h += "gpu_power=0\n";
+        if (g->cap(LT_CAP_CORE_CLOCK) < 0) h += "gpu_core_clock=0\n";
+        if (g->cap(LT_CAP_MEM_CLOCK) < 0)  h += "gpu_mem_clock=0\n";
+        // ... and these unless known to be supported (rarely available).
+        if (g->cap(LT_CAP_FAN) <= 0)       h += "gpu_fan=0\n";
+        if (g->cap(LT_CAP_JUNCTION) <= 0)  h += "gpu_junction_temp=0\n";
+        if (g->cap(LT_CAP_VOLTAGE) <= 0)   h += "gpu_voltage=0\n";
+        if (g->cap(LT_CAP_MEM_TEMP) <= 0)  h += "gpu_mem_temp=0\n";
+    } else {
+        h += "gpu_fan=0\ngpu_junction_temp=0\ngpu_voltage=0\ngpu_mem_temp=0\n";
+    }
+    h += "ram_temp=0\n";                        // no RAM temperature API on Windows
+    if (!cpu_temp_supported()) h += "cpu_temp=0\n";   // needs the optional PawnIO driver
+    if (!cpu_power_supported()) h += "cpu_power=0\n";
+    std::lock_guard<std::mutex> lk(g_cfg_mtx);
+    if (h == g_hide_lines) return false;
+    g_hide_lines = h;
+    return true;
+}
+
+// MangoHud reads %APPDATA%\MangoHud\MangoHud.conf and reloads it on change.
+static void write_mangohud_config()
+{
+    std::lock_guard<std::mutex> lk(g_cfg_mtx);
+    if (g_gpu_count < 0) g_gpu_index = pick_gpu_index(g_gpu_count);
+
+    CreateDirectoryW(g_cfg_dir.c_str(), nullptr);
+    int level = g_level.load();
+    std::string cfg = "# Written by LT MangoHud Windows. Use the tray icon to change the level.\n";
+    char buf[128];
+    snprintf(buf, sizeof(buf), "preset=%d\nfont_size=%d\n", level == 0 ? 1 : level, font_size_for_screen());
+    cfg += buf;
+    if (g_gpu_count > 1) {
+        snprintf(buf, sizeof(buf), "gpu_list=%d\n", g_gpu_index);
+        cfg += buf;
+    }
+    cfg += g_hide_lines;
+    // The external overlay cannot tell the game's graphics API: label "FPS".
+    cfg += "hide_engine_names=1\n";
+    // "%T" (MangoHud default) is not understood by the Windows C runtime.
+    cfg += "time_format=%H:%M:%S\n";
+    if (cfg == g_last_cfg) return;
+    g_last_cfg = cfg;
+    if (!write_text_file(g_cfg_dir + L"\\MangoHud.conf", cfg))
+        log_line(L"could not write MangoHud.conf (error %lu)", GetLastError());
+}
+
+// ===========================================================================
+// Game detection
+// ===========================================================================
+static const wchar_t* kNotGames[] = {
+    L"explorer.exe", L"dwm.exe", L"ltmangohudwindows.exe", L"applicationframehost.exe",
+    L"systemsettings.exe", L"searchhost.exe", L"searchapp.exe", L"startmenuexperiencehost.exe",
+    L"shellexperiencehost.exe", L"textinputhost.exe", L"lockapp.exe", L"taskmgr.exe",
+    L"chrome.exe", L"msedge.exe", L"firefox.exe", L"opera.exe", L"brave.exe", L"vivaldi.exe",
+    L"iexplore.exe", L"msedgewebview2.exe", L"arc.exe", L"thorium.exe", L"zen.exe", L"floorp.exe",
+    L"steam.exe", L"steamwebhelper.exe", L"epicgameslauncher.exe", L"epicwebhelper.exe",
+    L"galaxyclient.exe", L"battle.net.exe", L"eadesktop.exe", L"upc.exe", L"ubisoftconnect.exe",
+    L"playnite.desktopapp.exe", L"playnite.fullscreenapp.exe", L"heroic.exe", L"xboxpcapp.exe",
+    L"discord.exe", L"spotify.exe", L"teams.exe", L"ms-teams.exe", L"slack.exe", L"zoom.exe",
+    L"whatsapp.exe", L"telegram.exe", L"signal.exe", L"code.exe", L"devenv.exe", L"obs64.exe",
+    L"vlc.exe", L"mpv.exe", L"mpc-hc64.exe", L"mpc-be64.exe", L"potplayermini64.exe",
+    L"wmplayer.exe", L"video.ui.exe", L"microsoft.media.player.exe", L"photos.exe",
+    L"winword.exe", L"excel.exe", L"powerpnt.exe", L"outlook.exe", L"olk.exe", L"onenote.exe",
+    L"acrobat.exe", L"acrord32.exe", L"windowsterminal.exe", L"cmd.exe", L"powershell.exe",
+    L"pwsh.exe", L"conhost.exe", L"notepad.exe", L"mspaint.exe", L"nvidia app.exe",
+    L"radeonsoftware.exe", L"msiafterburner.exe", L"rtss.exe",
+};
+
+// Exe names come from a process snapshot, so no handle to the game is needed
+// (anti-cheat protected games refuse handles).
+static std::wstring process_name(DWORD pid)
+{
+    static std::unordered_map<DWORD, std::wstring> cache;
+    static ULONGLONG cache_time = 0;
+    auto it = cache.find(pid);
+    if (it != cache.end() && GetTickCount64() - cache_time < 5000) return it->second;
+
+    cache.clear();
+    cache_time = GetTickCount64();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe = { sizeof(pe) };
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                std::wstring n = pe.szExeFile;
+                for (auto& c : n) c = (wchar_t)towlower(c);
+                cache[pe.th32ProcessID] = n;
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    it = cache.find(pid);
+    return it != cache.end() ? it->second : std::wstring();
+}
+
+static bool is_not_game(const std::wstring& name)
+{
+    for (auto n : kNotGames)
+        if (name == n) return true;
+    return false;
+}
+
+static DWORD find_dwm_pid()
+{
+    static DWORD cached = 0;
+    if (cached) {
+        HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, cached);
+        if (h) {
+            bool alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+            CloseHandle(h);
+            if (alive) return cached;
+        }
+        cached = 0;
+    }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe = { sizeof(pe) };
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"dwm.exe") == 0) { cached = pe.th32ProcessID; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return cached;
+}
+
+struct target_t {
+    bool  show = false;
+    bool  desktop = false;   // outside games ("Show always"): measure the desktop compositor
+    DWORD pid = 0;
+    RECT  rect = {};
+};
+
+static target_t pick_target_impl(HWND own_overlay);
+
+// While our tray menu / settings window or the taskbar is in front, keep
+// showing the game that was active before (otherwise FPS would drop to 0).
+static target_t pick_target(HWND own_overlay)
+{
+    static target_t last;
+    static ULONGLONG last_game = 0;
+    HWND fg = GetForegroundWindow();
+    DWORD fg_pid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+    wchar_t cls[64] = {};
+    if (fg) GetClassNameW(fg, cls, 64);
+    bool ours_or_shell = fg_pid == GetCurrentProcessId() ||
+                         !wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd") ||
+                         !wcscmp(cls, L"NotifyIconOverflowWindow") || !wcscmp(cls, L"#32768") ||
+                         !wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") ||
+                         !wcscmp(cls, L"Xaml_WindowedPopupClass");
+    ULONGLONG now = GetTickCount64();
+    if (ours_or_shell && last.show && !last.desktop && now - last_game < 30000)
+        return last;
+    target_t t = pick_target_impl(own_overlay);
+    last = t;
+    if (t.show && !t.desktop) last_game = now;
+    return t;
+}
+
+static target_t pick_target_impl(HWND own_overlay)
+{
+    target_t t;
+    HWND fg = GetForegroundWindow();
+    DWORD fg_pid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+
+    RECT mon = {};
+    HMONITOR hm = MonitorFromWindow(fg ? fg : GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = { sizeof(mi) };
+    GetMonitorInfoW(hm, &mi);
+    mon = mi.rcMonitor;
+
+    // Once a game is detected, keep showing the overlay while it stays in the
+    // foreground, even if it briefly renders few frames (loading screens).
+    static DWORD sticky_pid = 0;
+    static ULONGLONG sticky_seen = 0;
+    ULONGLONG now = GetTickCount64();
+    bool sticky = fg_pid && fg_pid == sticky_pid && now - sticky_seen < 15000;
+
+    bool is_game = false;
+    RECT game_rect = mon;
+    if (fg && fg != own_overlay && fg_pid != GetCurrentProcessId() && IsWindowVisible(fg) && !IsIconic(fg)) {
+        std::wstring name = process_name(fg_pid);
+        int presents = lt_etw::presents_last_second(fg_pid);
+        if (!is_not_game(name) && (presents >= 10 || (sticky && presents > 0) || (sticky && now - sticky_seen < 3000))) {
+            RECT wr;
+            GetWindowRect(fg, &wr);
+            bool fullscreen = wr.left <= mon.left && wr.top <= mon.top && wr.right >= mon.right && wr.bottom >= mon.bottom;
+            if (fullscreen) {
+                is_game = true;
+            } else {
+                // Windowed game: use its client area.
+                RECT cr;
+                GetClientRect(fg, &cr);
+                POINT tl = { cr.left, cr.top };
+                ClientToScreen(fg, &tl);
+                int w = cr.right - cr.left, h = cr.bottom - cr.top;
+                if (w >= 640 && h >= 400) {
+                    is_game = true;
+                    game_rect = { tl.x, tl.y, tl.x + w, tl.y + h };
+                }
+            }
+        }
+    }
+
+    if (is_game) {
+        if (lt_etw::presents_last_second(fg_pid) > 0) { sticky_pid = fg_pid; sticky_seen = now; }
+        t.show = true;
+        t.pid = fg_pid;
+        t.rect = game_rect;
+    } else if (g_mode.load() == MODE_ALWAYS) {
+        t.show = true;
+        t.desktop = true;
+        t.pid = 0;
+        t.rect = mon;
+    }
+    return t;
+}
+
+// ===========================================================================
+// Overlay window (own thread)
+// ===========================================================================
+static LRESULT CALLBACK overlay_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+struct overlay_gfx {
+    HWND hwnd = nullptr;
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    IDXGISwapChain1* sc = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    IDCompositionDevice* dcomp = nullptr;
+    IDCompositionTarget* target = nullptr;
+    IDCompositionVisual* visual = nullptr;
+    int w = 0, h = 0;
+
+    bool create_rtv()
+    {
+        ID3D11Texture2D* bb = nullptr;
+        if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb)) || !bb) return false;
+        HRESULT hr = dev->CreateRenderTargetView(bb, nullptr, &rtv);
+        bb->Release();
+        return SUCCEEDED(hr);
+    }
+
+    bool init(int width, int height)
+    {
+        w = width; h = height;
+        hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW |
+                               WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                               OVL_CLASS, L"LT MangoHud Windows Overlay", WS_POPUP,
+                               0, 0, w, h, nullptr, nullptr, g_inst, nullptr);
+        if (!hwnd) return false;
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        // Keep the overlay out of screenshots/recordings of the desktop? No: leave it visible
+        // so it behaves like the SteamOS overlay in captures.
+
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        D3D_FEATURE_LEVEL lvl;
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
+                                       D3D11_SDK_VERSION, &dev, &lvl, &ctx);
+        if (FAILED(hr))
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0,
+                                   D3D11_SDK_VERSION, &dev, &lvl, &ctx);
+        if (FAILED(hr)) { log_line(L"D3D11CreateDevice failed 0x%08lx", (unsigned long)hr); return false; }
+
+        IDXGIDevice* xdev = nullptr; IDXGIAdapter* ad = nullptr; IDXGIFactory2* fac = nullptr;
+        dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&xdev);
+        if (xdev) xdev->GetAdapter(&ad);
+        if (ad) ad->GetParent(__uuidof(IDXGIFactory2), (void**)&fac);
+        if (!fac) { log_line(L"no IDXGIFactory2"); if (ad) ad->Release(); if (xdev) xdev->Release(); return false; }
+
+        DXGI_SWAP_CHAIN_DESC1 sd = {};
+        sd.Width = w; sd.Height = h;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.BufferCount = 2;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        hr = fac->CreateSwapChainForComposition(dev, &sd, nullptr, &sc);
+        fac->Release(); ad->Release();
+        if (FAILED(hr)) { log_line(L"CreateSwapChainForComposition failed 0x%08lx", (unsigned long)hr); xdev->Release(); return false; }
+
+        hr = DCompositionCreateDevice(xdev, __uuidof(IDCompositionDevice), (void**)&dcomp);
+        xdev->Release();
+        if (FAILED(hr)) { log_line(L"DCompositionCreateDevice failed 0x%08lx", (unsigned long)hr); return false; }
+        dcomp->CreateTargetForHwnd(hwnd, TRUE, &target);
+        dcomp->CreateVisual(&visual);
+        if (!target || !visual) return false;
+        visual->SetContent(sc);
+        target->SetRoot(visual);
+        dcomp->Commit();
+        return create_rtv();
+    }
+
+    void resize(int width, int height)
+    {
+        if (width == w && height == h) return;
+        w = width; h = height;
+        if (rtv) { rtv->Release(); rtv = nullptr; }
+        sc->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
+        create_rtv();
+    }
+
+    void shutdown()
+    {
+        if (rtv) rtv->Release();
+        if (visual) visual->Release();
+        if (target) target->Release();
+        if (dcomp) dcomp->Release();
+        if (sc) sc->Release();
+        if (ctx) ctx->Release();
+        if (dev) dev->Release();
+        if (hwnd) DestroyWindow(hwnd);
+        *this = overlay_gfx{};
+    }
+};
+
+extern void (*lt_log_hook)(const char*);
+static void nvml_log_hook(const char* s) { log_line(L"%hs", s); }
+
+static void overlay_main()
+{
+    MSG m;
+    PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE); // create the message queue
+
+    init_spdlog();
+    static overlay_params params {};
+    _params = &params;
+    parse_overlay_config(&params, getenv("MANGOHUD_CONFIG"), false);
+    if (!gpus) gpus = std::make_unique<GPUS>(&params);
+    init_cpu_stats(params);
+    init_system_info();
+    if (!logger) logger = std::make_unique<Logger>(&params);
+    static notify_thread notifier;
+    notifier.params = &params;
+    start_notifier(notifier);
+    uint32_t vendor = get_device_id_dxgi();
+    static swapchain_stats sw_stats {};
+    ImVec2 window_size;
+
+    lt_etw::start_result er = lt_etw::start();
+    log_line(L"ETW: %ls", er == lt_etw::start_result::ok ? L"ok" :
+                          er == lt_etw::start_result::access_denied ? L"access denied" : L"failed");
+    PostMessageW(g_msgwnd, WM_APP_ETW, (WPARAM)er, 0);
+
+    overlay_gfx gfx;
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    if (!gfx.init(sw, sh)) {
+        log_line(L"overlay init failed");
+        gfx.shutdown();
+        lt_etw::stop();
+        stop_notifier(notifier);
+        return;
+    }
+
+    ImGui::CreateContext();
+    ImPlot::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    ImGui::StyleColorsDark();
+    HUDElements.convert_colors(false, params);
+    ImGui_ImplDX11_Init(gfx.dev, gfx.ctx);
+    create_fonts(nullptr, params, sw_stats.font_small, sw_stats.font_text, sw_stats.font_secondary);
+    sw_stats.font_params_hash = params.font_params_hash;
+
+    bool visible = false;
+    RECT cur = {};
+    target_t tgt;
+    ULONGLONG last_pick = 0, last_topmost = 0, last_frame = 0, last_hw = 0, last_tick = GetTickCount64();
+    DWORD last_pid = 0;
+    ULONGLONG last_desktop_draw = 0;
+    LARGE_INTEGER qf, q0, q1;
+    QueryPerformanceFrequency(&qf);
+    QueryPerformanceCounter(&q0);
+
+    ULONGLONG caps_start = GetTickCount64(), caps_last = 0;
+    while (!g_quit.load()) {
+        // Sensors become known shortly after start (first samples): re-check
+        // for the first minute and hide values this PC does not report.
+        {
+            ULONGLONG t = GetTickCount64();
+            if (t - caps_last >= (t - caps_start < 60000 ? 3000u : 10000u)) {
+                caps_last = t;
+                if (update_hide_lines()) {
+                    write_mangohud_config();
+                    log_line(L"sensor fields updated");
+                }
+            }
+        }
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) g_quit = true;
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        if (g_quit.load()) break;
+
+        ULONGLONG now = GetTickCount64();
+        if (now - last_pick >= 250) {
+            last_pick = now;
+            tgt = pick_target(gfx.hwnd);
+        }
+
+        bool want = tgt.show && g_level.load() > 0;
+        if (!want) {
+            if (visible) { ShowWindow(gfx.hwnd, SW_HIDE); visible = false; }
+            if (tgt.pid) lt_etw::drain(tgt.pid);
+            Sleep(100);
+            continue;
+        }
+
+        int w = tgt.rect.right - tgt.rect.left, h = tgt.rect.bottom - tgt.rect.top;
+        if (w < 1 || h < 1) { Sleep(100); continue; }
+        if (memcmp(&cur, &tgt.rect, sizeof(RECT)) != 0 || !visible) {
+            cur = tgt.rect;
+            gfx.resize(w, h);
+            SetWindowPos(gfx.hwnd, HWND_TOPMOST, cur.left, cur.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            visible = true;
+            last_topmost = now;
+        } else if (now - last_topmost > 1000) {
+            // Fullscreen games are often topmost too; stay above them.
+            SetWindowPos(gfx.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            last_topmost = now;
+        }
+
+        // Outside games Windows offers no frame rate to measure: show "-".
+        // Values only change twice a second there, so redraw at that rate.
+        lt_no_fps = false;   // user prefers "0" + flat graph on the desktop
+        if (tgt.desktop && now - last_desktop_draw < 500) {
+            Sleep(10);
+            continue;
+        }
+
+        // Feed the game's real frame times into MangoHud.
+        DWORD key = tgt.desktop ? 0xFFFFFFFF : tgt.pid;
+        if (key != last_pid) {
+            last_pid = key;
+            sw_stats.last_present_time = 0;
+            sw_stats.n_frames_since_update = 0;
+            sw_stats.last_fps_update = os_time_get_nano();
+        }
+        {
+            std::lock_guard<std::mutex> lk(notifier.mutex);
+            std::vector<uint64_t> frames;
+            if (tgt.desktop)
+                last_desktop_draw = now;
+            else
+                frames = lt_etw::drain(tgt.pid);
+            for (uint64_t ft : frames)
+                update_hud_info_with_frametime(sw_stats, params, vendor, ft);
+            if (!frames.empty()) {
+                last_frame = now;
+            } else {
+                if (now - last_frame > 1000) {
+                    sw_stats.fps = 0;
+                    fps = 0;
+                }
+                if (now - last_hw >= 500) {
+                    last_hw = now;
+                    update_hw_info(params, vendor);
+                    // MangoHud refreshes these only while frames arrive.
+                    if (HUDElements.net) HUDElements.net->update();
+                    auto rp = get_params();
+                    if (rp && rp->enabled[OVERLAY_PARAM_ENABLED_time]) {
+                        std::time_t tt = std::time(nullptr);
+                        char tb[64] = {};
+                        std::strftime(tb, sizeof(tb), rp->time_format.c_str(), std::localtime(&tt));
+                        sw_stats.time = tb;
+                    }
+                }
+            }
+
+            if (HUDElements.colors.update)
+                HUDElements.convert_colors(params);
+            if (sw_stats.font_params_hash != params.font_params_hash) {
+                sw_stats.font_params_hash = params.font_params_hash;
+                create_fonts(nullptr, params, sw_stats.font_small, sw_stats.font_text, sw_stats.font_secondary);
+                ImGui_ImplDX11_InvalidateDeviceObjects();
+                ImGui_ImplDX11_CreateDeviceObjects();
+            }
+
+            QueryPerformanceCounter(&q1);
+            io.DeltaTime = std::max(0.0001f, (float)((double)(q1.QuadPart - q0.QuadPart) / qf.QuadPart));
+            q0 = q1;
+            io.DisplaySize = ImVec2((float)w, (float)h);
+            ImGui_ImplDX11_NewFrame();
+            ImGui::NewFrame();
+            overlay_new_frame(params);
+            position_layer(sw_stats, params, window_size);
+            render_imgui(sw_stats, params, window_size, false);
+            overlay_end_frame();
+            ImGui::Render();
+        }
+
+        const float clear[4] = { 0, 0, 0, 0 };
+        gfx.ctx->OMSetRenderTargets(1, &gfx.rtv, nullptr);
+        gfx.ctx->ClearRenderTargetView(gfx.rtv, clear);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        gfx.sc->Present(1, 0);   // paced by the display
+        (void)last_tick;
+    }
+
+    ImGui_ImplDX11_Shutdown();
+    ImPlot::DestroyContext();
+    ImGui::DestroyContext();
+    gfx.shutdown();
+    lt_etw::stop();
+    stop_notifier(notifier);
+    stop_hw_updater();
+}
+
+// ===========================================================================
+// Crash safety: log where it crashed, and don't start at the same level again
+// ===========================================================================
+static wchar_t g_crash_log_path[MAX_PATH * 2];
+
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
+{
+    void* addr = ep->ExceptionRecord->ExceptionAddress;
+    HMODULE mod = nullptr;
+    wchar_t modname[MAX_PATH] = L"?";
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCWSTR)addr, &mod);
+    if (mod) GetModuleFileNameW(mod, modname, MAX_PATH);
+    // No locks or heap work here: write directly.
+    HANDLE f = CreateFileW(g_crash_log_path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        char line[1024];
+        int n = _snprintf(line, sizeof(line), "CRASH code 0x%08lX at %ls+0x%llX (level %d)\r\n",
+                          (unsigned long)ep->ExceptionRecord->ExceptionCode, modname,
+                          (unsigned long long)((char*)addr - (char*)mod), g_level.load());
+        DWORD w;
+        if (n > 0) WriteFile(f, line, (DWORD)n, &w, nullptr);
+        CloseHandle(f);
+    }
+    DWORD lvl = (DWORD)g_level.load();
+    RegSetKeyValueW(HKEY_CURRENT_USER, REG_KEY, L"CrashedAtLevel", REG_DWORD, &lvl, sizeof(lvl));
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// ===========================================================================
+// Tray icon, menu and settings window (main thread)
+// ===========================================================================
+static void tray_tip(NOTIFYICONDATAW& nid)
+{
+    if (g_level.load() == 0)
+        swprintf(nid.szTip, 128, L"%ls – Off", APP_NAME);
+    else
+        swprintf(nid.szTip, 128, L"%ls – %ls", APP_NAME, kLevelNames[g_level.load()]);
+}
+
+static void tray_add()
+{
+    NOTIFYICONDATAW nid = { sizeof(nid) };
+    nid.hWnd = g_msgwnd;
+    nid.uID = ID_TRAY;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    tray_tip(nid);
+    Shell_NotifyIconW(NIM_ADD, &nid);
+    nid.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &nid);
+}
+
+static void tray_update()
+{
+    NOTIFYICONDATAW nid = { sizeof(nid) };
+    nid.hWnd = g_msgwnd;
+    nid.uID = ID_TRAY;
+    nid.uFlags = NIF_TIP;
+    tray_tip(nid);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+static void tray_balloon(const wchar_t* title, const wchar_t* text)
+{
+    NOTIFYICONDATAW nid = { sizeof(nid) };
+    nid.hWnd = g_msgwnd;
+    nid.uID = ID_TRAY;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    wcsncpy_s(nid.szInfoTitle, title, _TRUNCATE);
+    wcsncpy_s(nid.szInfo, text, _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+static void tray_remove()
+{
+    NOTIFYICONDATAW nid = { sizeof(nid) };
+    nid.hWnd = g_msgwnd;
+    nid.uID = ID_TRAY;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+static void ui_sync()
+{
+    if (!g_ui) return;
+    for (int i = 0; i < 5; i++)
+        SendDlgItemMessageW(g_ui, IDC_RADIO0 + i, BM_SETCHECK, i == g_level.load() ? BST_CHECKED : BST_UNCHECKED, 0);
+    for (int i = 0; i < 2; i++)
+        SendDlgItemMessageW(g_ui, IDC_MODE_GAMES + i, BM_SETCHECK, i == g_mode.load() ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(g_ui, IDC_AUTOSTART, BM_SETCHECK, autostart_enabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+static void apply_level(int level)
+{
+    if (level < 0 || level > 4) return;
+    g_level = level;
+    set_reg_dword(L"Level", level);
+    write_mangohud_config();
+    tray_update();
+    ui_sync();
+    log_line(L"level %d", level);
+}
+
+static void apply_mode(int mode)
+{
+    if (mode != MODE_GAMES && mode != MODE_ALWAYS) return;
+    g_mode = mode;
+    set_reg_dword(L"Mode", mode);
+    ui_sync();
+    log_line(L"mode %d", mode);
+}
+
+static void show_menu()
+{
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < 5; i++)
+        AppendMenuW(m, MF_STRING, IDM_LEVEL0 + i, kLevelNames[i]);
+    CheckMenuRadioItem(m, IDM_LEVEL0, IDM_LEVEL4, IDM_LEVEL0 + g_level.load(), MF_BYCOMMAND);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    for (int i = 0; i < 2; i++)
+        AppendMenuW(m, MF_STRING, IDM_MODE_GAMES + i, kModeNames[i]);
+    CheckMenuRadioItem(m, IDM_MODE_GAMES, IDM_MODE_ALWAYS, IDM_MODE_GAMES + g_mode.load(), MF_BYCOMMAND);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
+    AppendMenuW(m, MF_STRING, IDM_OPEN, L"Open…");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit");
+    SetMenuDefaultItem(m, IDM_OPEN, FALSE);
+
+    POINT pt; GetCursorPos(&pt);
+    SetForegroundWindow(g_msgwnd);
+    TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, g_msgwnd, nullptr);
+    PostMessageW(g_msgwnd, WM_NULL, 0, 0);
+    DestroyMenu(m);
+}
+
+static UINT window_dpi(HWND w)
+{
+    typedef UINT (WINAPI *GetDpiForWindow_t)(HWND);
+    static auto fn = (GetDpiForWindow_t)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    return fn ? fn(w) : 96;
+}
+
+static void ui_create_controls(HWND w)
+{
+    int dpi = (int)window_dpi(w);
+    if (g_font) DeleteObject(g_font);
+    if (g_font_bold) DeleteObject(g_font_bold);
+    NONCLIENTMETRICSW ncm = { sizeof(ncm) };
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+    ncm.lfMessageFont.lfHeight = -MulDiv(10, dpi, 72);
+    g_font = CreateFontIndirectW(&ncm.lfMessageFont);
+    ncm.lfMessageFont.lfWeight = FW_SEMIBOLD;
+    g_font_bold = CreateFontIndirectW(&ncm.lfMessageFont);
+
+    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
+    int x = S(20), y = S(16), cw = S(290), rh = S(26);
+    auto ctl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int cx, int cy, int cww, int chh, int id, HFONT f) {
+        HWND c = CreateWindowW(cls, text, WS_CHILD | WS_VISIBLE | style, cx, cy, cww, chh, w,
+                               (HMENU)(INT_PTR)id, g_inst, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
+    };
+
+    ctl(L"STATIC", L"Performance overlay level", 0, x, y, cw, rh, IDC_TITLE, g_font_bold);
+    y += rh + S(2);
+    for (int i = 0; i < 5; i++) {
+        ctl(L"BUTTON", kLevelNames[i], WS_TABSTOP | BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP : 0),
+            x + S(8), y, cw, rh, IDC_RADIO0 + i, g_font);
+        y += rh;
+    }
+    y += S(12);
+    ctl(L"STATIC", L"Where to show it", WS_GROUP, x, y, cw, rh, IDC_TITLE2, g_font_bold);
+    y += rh + S(2);
+    for (int i = 0; i < 2; i++) {
+        ctl(L"BUTTON", kModeNames[i], WS_TABSTOP | BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP : 0),
+            x + S(8), y, cw, rh, IDC_MODE_GAMES + i, g_font);
+        y += rh;
+    }
+    y += S(12);
+    ctl(L"BUTTON", L"Start with Windows", WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, x, y, cw, rh, IDC_AUTOSTART, g_font);
+    y += rh + S(16);
+    ctl(L"BUTTON", L"Exit", WS_TABSTOP | BS_PUSHBUTTON, x + cw - S(100), y, S(100), S(30), IDC_EXIT, g_font);
+    y += S(30) + S(16);
+
+    RECT rc = { 0, 0, x * 2 + cw, y };
+    AdjustWindowRectEx(&rc, GetWindowLongW(w, GWL_STYLE), FALSE, GetWindowLongW(w, GWL_EXSTYLE));
+    SetWindowPos(w, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
+}
+
+static void do_exit();
+
+static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE:
+        ui_create_controls(w);
+        return 0;
+    case WM_DPICHANGED: {
+        for (HWND c = GetWindow(w, GW_CHILD); c; ) { HWND n = GetWindow(c, GW_HWNDNEXT); DestroyWindow(c); c = n; }
+        RECT* r = (RECT*)lp;
+        SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
+        ui_create_controls(w);
+        ui_sync();
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+        SetBkMode((HDC)wp, TRANSPARENT);
+        return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id >= IDC_RADIO0 && id <= IDC_RADIO4 && HIWORD(wp) == BN_CLICKED) apply_level(id - IDC_RADIO0);
+        else if ((id == IDC_MODE_GAMES || id == IDC_MODE_ALWAYS) && HIWORD(wp) == BN_CLICKED) apply_mode(id - IDC_MODE_GAMES);
+        else if (id == IDC_AUTOSTART) { set_autostart(SendDlgItemMessageW(w, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED); ui_sync(); }
+        else if (id == IDC_EXIT) do_exit();
+        else if (id == IDCANCEL) DestroyWindow(w);
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(w);   // closing the window keeps the app running in the tray
+        return 0;
+    case WM_DESTROY:
+        g_ui = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+static void open_ui()
+{
+    if (g_ui) {
+        ShowWindow(g_ui, SW_SHOWNORMAL);
+        SetForegroundWindow(g_ui);
+        return;
+    }
+    g_ui = CreateWindowExW(0, UI_CLASS, APP_NAME, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                           CW_USEDEFAULT, CW_USEDEFAULT, 380, 480, nullptr, nullptr, g_inst, nullptr);
+    if (!g_ui) return;
+    RECT wr, wa;
+    GetWindowRect(g_ui, &wr);
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    SetWindowPos(g_ui, nullptr, wa.left + ((wa.right - wa.left) - (wr.right - wr.left)) / 2,
+                 wa.top + ((wa.bottom - wa.top) - (wr.bottom - wr.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    ui_sync();
+    ShowWindow(g_ui, SW_SHOWNORMAL);
+    SetForegroundWindow(g_ui);
+}
+
+static void do_exit()
+{
+    log_line(L"exit");
+    g_quit = true;
+    if (g_overlay_tid) PostThreadMessageW(g_overlay_tid, WM_QUIT, 0, 0);
+    if (g_overlay_thread.joinable()) g_overlay_thread.join();
+    tray_remove();
+    if (g_ui) DestroyWindow(g_ui);
+    DestroyWindow(g_msgwnd);
+}
+
+static LRESULT CALLBACK main_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (g_taskbar_created && msg == g_taskbar_created) {
+        tray_add();
+        return 0;
+    }
+    switch (msg) {
+    case WM_TRAY:
+        switch (LOWORD(lp)) {
+        case WM_LBUTTONUP:
+        case NIN_SELECT:
+        case NIN_KEYSELECT:
+            open_ui();
+            break;
+        case WM_CONTEXTMENU:   // NOTIFYICON_VERSION_4 sends this once per right-click
+            show_menu();
+            break;
+        }
+        return 0;
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id >= IDM_LEVEL0 && id <= IDM_LEVEL4) apply_level(id - IDM_LEVEL0);
+        else if (id == IDM_MODE_GAMES || id == IDM_MODE_ALWAYS) apply_mode(id - IDM_MODE_GAMES);
+        else if (id == IDM_AUTOSTART) { set_autostart(!autostart_enabled()); ui_sync(); }
+        else if (id == IDM_OPEN) open_ui();
+        else if (id == IDM_EXIT) do_exit();
+        return 0;
+    }
+    case WM_APP_ETW:
+        if ((lt_etw::start_result)wp != lt_etw::start_result::ok && !g_etw_warned) {
+            g_etw_warned = true;
+            tray_balloon(APP_NAME,
+                L"Frame rate measurement could not be started. The overlay will show 0 FPS.");
+        }
+        return 0;
+    case WM_APP_EXIT:
+        do_exit();
+        return 0;
+
+    case WM_ENDSESSION:
+        if (wp) do_exit();
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
+{
+    g_inst = inst;
+    typedef BOOL (WINAPI *SetCtx_t)(HANDLE);
+    if (auto fn = (SetCtx_t)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext"))
+        fn((HANDLE)-4 /* PER_MONITOR_AWARE_V2 */);
+
+    // Setup asks which optional extras this PC needs (exit code bits):
+    //   1 = CPU power is reported by Windows without a driver
+    //   2 = CPU is supported by the PawnIO modules (Intel / AMD Zen)
+    //   4 = PawnIO is already installed on this PC
+    if (cmdline && wcsstr(cmdline, L"--hwcheck")) {
+        int code = 0;
+        if (cpu_power_supported_without_driver()) code |= 1;
+        if (lt_pawnio_cpu_supported()) code |= 2;
+        if (lt_pawnio_installed()) code |= 4;
+        return code;
+    }
+
+    bool quit_request = cmdline && wcsstr(cmdline, L"--quit");
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\LTMangoHudWindows");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND other = FindWindowW(WND_CLASS, nullptr);
+        if (other) {
+            if (quit_request) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(other, &pid);
+                HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+                PostMessageW(other, WM_APP_EXIT, 0, 0);
+                if (h) { WaitForSingleObject(h, 5000); CloseHandle(h); }
+            } else {
+                PostMessageW(other, WM_COMMAND, IDM_OPEN, 0);
+            }
+        }
+        return 0;
+    }
+    if (quit_request) return 0;
+
+    g_cfg_dir = known_folder(FOLDERID_RoamingAppData) + L"\\MangoHud";
+    CreateDirectoryW(g_cfg_dir.c_str(), nullptr);
+    g_level = (int)std::min<DWORD>(reg_dword(L"Level", 2), 4);
+    wcsncpy_s(g_crash_log_path, (g_cfg_dir + L"\\app.log").c_str(), _TRUNCATE);
+    SetUnhandledExceptionFilter(crash_filter);
+    // If the last run crashed at this level, start at a safe level instead so
+    // the app stays usable.
+    DWORD crashed = reg_dword(L"CrashedAtLevel", 0xFFFF);
+    bool crash_fallback = false;
+    if (crashed != 0xFFFF) {
+        HKEY k;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_KEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+            RegDeleteValueW(k, L"CrashedAtLevel");
+            RegCloseKey(k);
+        }
+        if ((int)crashed == g_level.load() && g_level.load() != 0) {
+            g_level = g_level.load() == 2 ? 1 : 2;
+            set_reg_dword(L"Level", g_level.load());
+            crash_fallback = true;
+        }
+    }
+    g_mode = reg_dword(L"Mode", MODE_GAMES) == MODE_ALWAYS ? MODE_ALWAYS : MODE_GAMES;
+    write_mangohud_config();
+    log_line(L"start (level %d, mode %d)", g_level.load(), g_mode.load());
+    lt_log_hook = nvml_log_hook;
+
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
+
+    HICON big = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
+    HICON small = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                    GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = main_proc;
+    wc.hInstance = inst;
+    wc.lpszClassName = WND_CLASS;
+    wc.hIcon = big;
+    RegisterClassExW(&wc);
+
+    WNDCLASSEXW uc = { sizeof(uc) };
+    uc.lpfnWndProc = ui_proc;
+    uc.hInstance = inst;
+    uc.lpszClassName = UI_CLASS;
+    uc.hIcon = big;
+    uc.hIconSm = small;
+    uc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    uc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+    RegisterClassExW(&uc);
+
+    WNDCLASSEXW oc = { sizeof(oc) };
+    oc.lpfnWndProc = overlay_proc;
+    oc.hInstance = inst;
+    oc.lpszClassName = OVL_CLASS;
+    RegisterClassExW(&oc);
+
+    g_msgwnd = CreateWindowExW(0, WND_CLASS, APP_NAME, 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+    g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    // We run elevated: let Explorer and other instances reach our window.
+    ChangeWindowMessageFilterEx(g_msgwnd, g_taskbar_created, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(g_msgwnd, WM_COMMAND, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(g_msgwnd, WM_APP_EXIT, MSGFLT_ALLOW, nullptr);
+    tray_add();
+
+    if (crash_fallback) {
+        wchar_t msg[200];
+        swprintf(msg, 200, L"The overlay closed unexpectedly at level %lu last time. Switched to %ls.",
+                 (unsigned long)crashed, kLevelNames[g_level.load()]);
+        tray_balloon(APP_NAME, msg);
+        log_line(L"crash fallback from level %lu", (unsigned long)crashed);
+    }
+
+    g_overlay_thread = std::thread([] {
+        g_overlay_tid = GetCurrentThreadId();
+        overlay_main();
+    });
+
+    if (!(cmdline && wcsstr(cmdline, L"--autostart"))) open_ui();
+
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        if (g_ui && IsDialogMessageW(g_ui, &m)) continue;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    if (g_overlay_thread.joinable()) { g_quit = true; g_overlay_thread.join(); }
+    ReleaseMutex(mtx);
+    return 0;
+}
