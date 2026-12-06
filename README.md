@@ -1,6 +1,6 @@
 # LT MangoHud Windows
 
-A SteamOS-style performance overlay for Windows, based on [MangoHud](https://github.com/flightlessmango/MangoHud).
+A SteamOS-style performance overlay for Windows, built on [MangoHud-Windows](https://github.com/Leclowndu93150/MangoHud-Windows) by Leclowndu93150, the Windows port of [MangoHud](https://github.com/flightlessmango/MangoHud).
 Pick a level from 1 to 4, the same levels as the Steam Deck's performance overlay, and the overlay appears on top of your games.
 
 **It does not inject anything into games.** The overlay is a separate, transparent, click-through window. Frame rates come from Windows performance events (ETW), the same source [PresentMon](https://github.com/GameTechDev/PresentMon) uses.
@@ -52,9 +52,16 @@ The result is `installer/LT MangoHud Windows Setup.exe`.
 - `installer/` contains the NSIS script and installer files.
 - The Intel Graphics Control Library header is downloaded during the build, because its license does not allow storing it here.
 
+## Credits
+
+- **[MangoHud-Windows](https://github.com/Leclowndu93150/MangoHud-Windows)** by Leclowndu93150. This project is built on its Windows port of MangoHud, which provides the Windows sensor code (CPU, RAM, GPU via NVML/ADL/DXGI) and the rendering. `fork/` is based on commit [`5259255`](https://github.com/Leclowndu93150/MangoHud-Windows/commit/52592550824ae11d5c68a6826f07db5f60220d23).
+- **[MangoHud](https://github.com/flightlessmango/MangoHud)** by flightlessmango and contributors. It provides the original overlay, its layout and the performance levels.
+- **[PresentMon](https://github.com/GameTechDev/PresentMon)**. Its documented ETW events were the reference for the frame-rate measurement.
+- **[PawnIO](https://github.com/namazso/PawnIO)** by namazso, for the optional CPU temperature.
+
 ## License
 
-MIT, see [LICENSE](LICENSE). Based on MangoHud (© flightlessmango) and its Windows port [MangoHud-Windows](https://github.com/Leclowndu93150/MangoHud-Windows).
+MIT, see [LICENSE](LICENSE).
 Third-party components and their licenses are listed in [installer/THIRD_PARTY_NOTICES.txt](installer/THIRD_PARTY_NOTICES.txt).
 
 This project is not affiliated with MangoHud, Valve, NVIDIA, AMD or Intel.
