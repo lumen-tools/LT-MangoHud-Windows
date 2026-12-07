@@ -697,7 +697,7 @@ struct overlay_gfx {
         sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         sd.SampleDesc.Count = 1;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sd.BufferCount = 2;
+        sd.BufferCount = 3;
         sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
         hr = fac->CreateSwapChainForComposition(dev, &sd, nullptr, &sc);
@@ -800,6 +800,16 @@ static void overlay_main()
     LARGE_INTEGER qf, q0, q1;
     QueryPerformanceFrequency(&qf);
     QueryPerformanceCounter(&q0);
+
+    // Draw at the monitor's refresh rate on our own clock. Waiting for the
+    // display (Present with sync) made the overlay stutter over games that
+    // Lossless Scaling shows with VRR: the display then only refreshes when
+    // the scaled game presents, at an uneven rate.
+    HANDLE frame_timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+                                                TIMER_ALL_ACCESS);
+    if (!frame_timer) frame_timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    LARGE_INTEGER next_frame;
+    QueryPerformanceCounter(&next_frame);
 
     ULONGLONG caps_start = GetTickCount64(), caps_last = 0;
     while (!g_quit.load()) {
@@ -927,10 +937,43 @@ static void overlay_main()
         gfx.ctx->OMSetRenderTargets(1, &gfx.rtv, nullptr);
         gfx.ctx->ClearRenderTargetView(gfx.rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        gfx.sc->Present(1, 0);   // paced by the display
+        // Never block on the display; if it has not taken the last frames
+        // yet, skip this one.
+        gfx.sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+
+        {
+            DEVMODEW dm = { };
+            dm.dmSize = sizeof(dm);
+            static DWORD hz = 0;
+            static ULONGLONG hz_checked = 0;
+            if (!hz || now - hz_checked > 5000) {
+                hz_checked = now;
+                MONITORINFOEXW mi = { };
+                mi.cbSize = sizeof(mi);
+                hz = 60;
+                if (GetMonitorInfoW(MonitorFromWindow(gfx.hwnd, MONITOR_DEFAULTTOPRIMARY), &mi) &&
+                    EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
+                    hz = dm.dmDisplayFrequency;
+                if (hz > 360) hz = 360;
+            }
+            LARGE_INTEGER t;
+            QueryPerformanceCounter(&t);
+            next_frame.QuadPart += qf.QuadPart / hz;
+            if (next_frame.QuadPart < t.QuadPart) next_frame = t;   // fell behind: don't catch up
+            LONGLONG wait_100ns = (next_frame.QuadPart - t.QuadPart) * 10000000 / qf.QuadPart;
+            if (wait_100ns > 0) {
+                LARGE_INTEGER due;
+                due.QuadPart = -wait_100ns;
+                if (frame_timer && SetWaitableTimer(frame_timer, &due, 0, nullptr, nullptr, FALSE))
+                    WaitForSingleObject(frame_timer, 100);
+                else
+                    Sleep((DWORD)(wait_100ns / 10000));
+            }
+        }
         (void)last_tick;
     }
 
+    if (frame_timer) CloseHandle(frame_timer);
     ImGui_ImplDX11_Shutdown();
     ImPlot::DestroyContext();
     ImGui::DestroyContext();
