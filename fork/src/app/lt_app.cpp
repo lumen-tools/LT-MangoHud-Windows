@@ -822,14 +822,24 @@ static void overlay_main()
         ULONGLONG start = 0, last_frames = 0;
         unsigned loops = 0, frames = 0, max_gap = 0, max_loop = 0;
         unsigned ok = 0, busy = 0, err = 0;
+        unsigned sec[8] = {};   // longest time (ms) per part of the loop
         unsigned long last_err = 0;
     } dg;
     LARGE_INTEGER loop_t0;
     QueryPerformanceCounter(&loop_t0);
 
     ULONGLONG caps_start = GetTickCount64(), caps_last = 0;
+    LARGE_INTEGER sec_t;
+    auto sec_mark = [&](int i) {
+        LARGE_INTEGER t;
+        QueryPerformanceCounter(&t);
+        unsigned ms = (unsigned)((t.QuadPart - sec_t.QuadPart) * 1000 / qf.QuadPart);
+        if (ms > dg.sec[i]) dg.sec[i] = ms;
+        sec_t = t;
+    };
     while (!g_quit.load()) {
         QueryPerformanceCounter(&loop_t0);
+        sec_t = loop_t0;
         // Sensors become known shortly after start (first samples): re-check
         // for the first minute and hide values this PC does not report.
         {
@@ -848,6 +858,7 @@ static void overlay_main()
                 }
             }
         }
+        sec_mark(0);
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) g_quit = true;
             TranslateMessage(&m);
@@ -856,10 +867,12 @@ static void overlay_main()
         if (g_quit.load()) break;
 
         ULONGLONG now = GetTickCount64();
+        sec_mark(1);
         if (now - last_pick >= 250) {
             last_pick = now;
             tgt = pick_target(gfx.hwnd);
         }
+        sec_mark(2);
 
         bool want = tgt.show && g_level.load() > 0;
         if (!want) {
@@ -901,6 +914,7 @@ static void overlay_main()
             sw_stats.n_frames_since_update = 0;
             sw_stats.last_fps_update = os_time_get_nano();
         }
+        sec_mark(3);
         {
             std::lock_guard<std::mutex> lk(notifier.mutex);
             std::vector<uint64_t> frames;
@@ -963,6 +977,7 @@ static void overlay_main()
             ImGui::Render();
         }
 
+        sec_mark(4);
         // Shrink the overlay window to the area the HUD actually covers. A
         // transparent window over the whole screen made Windows blend the full
         // screen for every frame, which stalled the overlay for seconds over
@@ -988,13 +1003,16 @@ static void overlay_main()
 
         if (!gfx.rtv) gfx.resize(ow, oh);
         if (!gfx.rtv) { Sleep(50); continue; }
+        sec_mark(5);
         const float clear[4] = { 0, 0, 0, 0 };
         gfx.ctx->OMSetRenderTargets(1, &gfx.rtv, nullptr);
         gfx.ctx->ClearRenderTargetView(gfx.rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         // Never block on the display; if it has not taken the last frames
         // yet, skip this one.
+        sec_mark(6);
         HRESULT phr = gfx.sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        sec_mark(7);
         if (!tgt.desktop) {
             if (SUCCEEDED(phr) && phr != DXGI_STATUS_OCCLUDED) dg.ok++;
             else if (phr == DXGI_ERROR_WAS_STILL_DRAWING) dg.busy++;
@@ -1015,6 +1033,8 @@ static void overlay_main()
                          fr.right - fr.left, fr.bottom - fr.top, lt_etw::presents_last_second(tgt.pid),
                          dg.loops, dg.frames, dg.max_gap, dg.max_loop, dg.ok, dg.busy, dg.err,
                          dg.last_err, lt_etw::events_lost());
+                log_line(L"diag max ms: sensors %u msg %u pick %u pos %u hud %u size %u draw %u present %u",
+                         dg.sec[0], dg.sec[1], dg.sec[2], dg.sec[3], dg.sec[4], dg.sec[5], dg.sec[6], dg.sec[7]);
                 ULONGLONG lf = dg.last_frames;
                 dg = {};
                 dg.last_frames = lf;
