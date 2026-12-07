@@ -531,6 +531,32 @@ static target_t pick_target_impl(HWND own_overlay);
 
 // While our tray menu / settings window or the taskbar is in front, keep
 // showing the game that was active before (otherwise FPS would drop to 0).
+// The window Lossless Scaling shows a scaled game in: a visible, topmost
+// window of LosslessScaling.exe that covers the game's monitor.
+struct ls_find { RECT mon; HWND found; };
+static BOOL CALLBACK ls_enum(HWND w, LPARAM lp)
+{
+    ls_find* f = (ls_find*)lp;
+    if (!IsWindowVisible(w) || !(GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOPMOST)) return TRUE;
+    RECT r;
+    if (!GetWindowRect(w, &r)) return TRUE;
+    if (r.left > f->mon.left || r.top > f->mon.top || r.right < f->mon.right || r.bottom < f->mon.bottom) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (process_name(pid) != L"losslessscaling.exe") return TRUE;
+    f->found = w;
+    return FALSE;
+}
+
+static HWND find_ls_window(const RECT& game)
+{
+    MONITORINFO mi = { sizeof(mi) };
+    if (!GetMonitorInfoW(MonitorFromRect(&game, MONITOR_DEFAULTTONEAREST), &mi)) return nullptr;
+    ls_find f = { mi.rcMonitor, nullptr };
+    EnumWindows(ls_enum, (LPARAM)&f);
+    return f.found;
+}
+
 static target_t pick_target(HWND own_overlay)
 {
     static target_t last;
@@ -837,6 +863,7 @@ static void overlay_main()
     sw_stats.font_params_hash = params.font_params_hash;
 
     bool visible = false;
+    HWND ls_wnd = nullptr;   // Lossless Scaling's window while it scales the game
     int ow = 0, oh = 0;   // overlay window size: only the HUD's area, not the whole game
     RECT cur = {};
     target_t tgt;
@@ -912,6 +939,17 @@ static void overlay_main()
         if (now - last_pick >= 250) {
             last_pick = now;
             tgt = pick_target(gfx.hwnd);
+            // While Lossless Scaling scales the game, sit right below its
+            // window (above the game): Windows then does not have to blend
+            // the overlay over the scaled picture for every frame, and
+            // Lossless Scaling's DXGI capture takes the overlay into the
+            // scaled picture.
+            HWND ls = (tgt.show && !tgt.desktop) ? find_ls_window(tgt.rect) : nullptr;
+            if (ls != ls_wnd) {
+                ls_wnd = ls;
+                log_line(ls ? L"Lossless Scaling window found: overlay below it" : L"overlay topmost");
+                last_topmost = 0;
+            }
         }
         sec_mark(2);
 
@@ -930,12 +968,12 @@ static void overlay_main()
             if (ow < 1 || oh < 1) { ow = w; oh = h; }
             ow = std::min(ow, w); oh = std::min(oh, h);
             gfx.resize(ow, oh);
-            SetWindowPos(gfx.hwnd, HWND_TOPMOST, cur.left, cur.top, ow, oh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(gfx.hwnd, ls_wnd ? ls_wnd : HWND_TOPMOST, cur.left, cur.top, ow, oh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             visible = true;
             last_topmost = now;
         } else if (now - last_topmost > 1000) {
             // Fullscreen games are often topmost too; stay above them.
-            SetWindowPos(gfx.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(gfx.hwnd, ls_wnd ? ls_wnd : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             last_topmost = now;
         }
 
@@ -1037,7 +1075,7 @@ static void overlay_main()
                 if (nw != ow || nh != oh) {
                     ow = nw; oh = nh;
                     gfx.resize(ow, oh);
-                    SetWindowPos(gfx.hwnd, HWND_TOPMOST, cur.left, cur.top, ow, oh, SWP_NOACTIVATE);
+                    SetWindowPos(gfx.hwnd, nullptr, cur.left, cur.top, ow, oh, SWP_NOACTIVATE | SWP_NOZORDER);
                 }
             }
         }
