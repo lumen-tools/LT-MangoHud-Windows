@@ -171,7 +171,7 @@ lt_app = executable(
     dep_vulkan_headers, dep_vulkan_utility_libraries, windows_deps, implot_dep,
     dep_d3d11, dep_d3d12, dep_dxgi, dep_psapi, dep_iphlpapi,
     cc.find_library('dcomp'), cc.find_library('dwmapi'), cc.find_library('advapi32'),
-    cc.find_library('comctl32'), cc.find_library('shell32'), cc.find_library('ole32'),
+    cc.find_library('comctl32'), cc.find_library('comdlg32'), cc.find_library('shell32'), cc.find_library('ole32'),
     cc.find_library('uuid'), cc.find_library('tdh', required: false)],
   include_directories : [inc_common],
   install : true,

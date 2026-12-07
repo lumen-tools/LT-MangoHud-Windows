@@ -11,6 +11,7 @@ Pick a level from 1 to 4, the same levels as the Steam Deck's performance overla
 - **Show only in games** or **Show always**
 - **Tray icon**: right-click for the menu, left-click for a small settings window
 - **Start with Windows**, without a UAC prompt (scheduled task)
+- **Bypass**: add any program (.exe) to a list, and the overlay is never shown for it. Open it with the "Bypass…" button in the settings window or in the tray menu; "Add…" picks an .exe, "Delete" removes the selected one
 - FPS and frame-time graph
 - GPU load, temperature, clocks, power and VRAM; CPU load, clock and power; RAM, battery and more
 - Values your hardware does not report are hidden automatically

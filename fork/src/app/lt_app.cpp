@@ -4,12 +4,14 @@
 // Windows' own present events (ETW), like PresentMon.
 //
 // UI: tray icon (right-click menu) + small settings window with the same
-// options: overlay level 0-4, show always / only in games, start with Windows.
+// options: overlay level 0-4, show always / only in games, start with Windows,
+// and a "Bypass" list of programs (.exe) that never get the overlay.
 
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <dwmapi.h>
 #include <tlhelp32.h>
 #include <d3d11.h>
@@ -50,6 +52,7 @@ extern float frametime;
 #define WND_CLASS   L"LTMangoHudWindowsTray"
 #define UI_CLASS    L"LTMangoHudWindowsSettings"
 #define OVL_CLASS   L"LTMangoHudWindowsOverlay"
+#define BP_CLASS    L"LTMangoHudWindowsBypass"
 #define REG_KEY     L"Software\\LT MangoHud Windows"
 #define RUN_KEY     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define RUN_VALUE   L"LT MangoHud Windows"
@@ -64,10 +67,11 @@ enum { MODE_GAMES = 0, MODE_ALWAYS = 1 };
 enum {
     IDM_LEVEL0 = 1000, IDM_LEVEL1, IDM_LEVEL2, IDM_LEVEL3, IDM_LEVEL4,
     IDM_MODE_GAMES = 1050, IDM_MODE_ALWAYS,
-    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT,
+    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS,
     IDC_RADIO0 = 2000, IDC_RADIO1, IDC_RADIO2, IDC_RADIO3, IDC_RADIO4,
     IDC_MODE_GAMES = 2050, IDC_MODE_ALWAYS,
-    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2,
+    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS,
+    IDC_BP_TEXT = 2200, IDC_BP_LIST, IDC_BP_ADD, IDC_BP_DELETE, IDC_BP_CLOSE,
 };
 
 static const wchar_t* kLevelNames[5] = {
@@ -83,8 +87,8 @@ static const wchar_t* kModeNames[2] = {
 };
 
 static HINSTANCE g_inst;
-static HWND g_msgwnd, g_ui;
-static HFONT g_font, g_font_bold;
+static HWND g_msgwnd, g_ui, g_bp;
+static HFONT g_font, g_font_bold, g_bp_font;
 static UINT g_taskbar_created;
 static std::wstring g_cfg_dir;
 static std::atomic<int> g_level{2};
@@ -282,6 +286,51 @@ static void write_mangohud_config()
 }
 
 // ===========================================================================
+// Bypass list: programs (exe file names) that never get the overlay.
+// Stored in HKCU\Software\LT MangoHud Windows, value "Bypass" (REG_MULTI_SZ).
+// ===========================================================================
+static std::mutex g_bypass_mtx;
+static std::vector<std::wstring> g_bypass;   // file names as added, e.g. "Game.exe"
+
+static void load_bypass()
+{
+    std::vector<std::wstring> list;
+    DWORD sz = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, REG_KEY, L"Bypass", RRF_RT_REG_MULTI_SZ, nullptr, nullptr, &sz) == ERROR_SUCCESS && sz) {
+        std::vector<wchar_t> buf(sz / sizeof(wchar_t) + 2, 0);
+        DWORD sz2 = (DWORD)(buf.size() * sizeof(wchar_t));
+        if (RegGetValueW(HKEY_CURRENT_USER, REG_KEY, L"Bypass", RRF_RT_REG_MULTI_SZ, nullptr, buf.data(), &sz2) == ERROR_SUCCESS) {
+            for (const wchar_t* p = buf.data(); *p; p += wcslen(p) + 1)
+                list.push_back(p);
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_bypass_mtx);
+    g_bypass = list;
+}
+
+static void save_bypass()
+{
+    std::wstring data;
+    {
+        std::lock_guard<std::mutex> lk(g_bypass_mtx);
+        for (auto& n : g_bypass) { data += n; data.push_back(0); }
+    }
+    data.push_back(0);
+    if (data.size() == 1) data.push_back(0);   // empty list: two terminators
+    RegSetKeyValueW(HKEY_CURRENT_USER, REG_KEY, L"Bypass", REG_MULTI_SZ, data.data(),
+                    (DWORD)(data.size() * sizeof(wchar_t)));
+}
+
+static bool is_bypassed(const std::wstring& name)
+{
+    if (name.empty()) return false;
+    std::lock_guard<std::mutex> lk(g_bypass_mtx);
+    for (auto& n : g_bypass)
+        if (_wcsicmp(n.c_str(), name.c_str()) == 0) return true;
+    return false;
+}
+
+// ===========================================================================
 // Game detection
 // ===========================================================================
 static const wchar_t* kNotGames[] = {
@@ -414,6 +463,11 @@ static target_t pick_target_impl(HWND own_overlay)
     static ULONGLONG sticky_seen = 0;
     ULONGLONG now = GetTickCount64();
     bool sticky = fg_pid && fg_pid == sticky_pid && now - sticky_seen < 15000;
+
+    // Program on the bypass list in front: no overlay at all, not even with
+    // "Show always".
+    if (fg && fg_pid && fg_pid != GetCurrentProcessId() && is_bypassed(process_name(fg_pid)))
+        return t;
 
     bool is_game = false;
     RECT game_rect = mon;
@@ -880,6 +934,7 @@ static void show_menu()
     CheckMenuRadioItem(m, IDM_MODE_GAMES, IDM_MODE_ALWAYS, IDM_MODE_GAMES + g_mode.load(), MF_BYCOMMAND);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
+    AppendMenuW(m, MF_STRING, IDM_BYPASS, L"Bypass…");
     AppendMenuW(m, MF_STRING, IDM_OPEN, L"Open…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit");
@@ -937,6 +992,7 @@ static void ui_create_controls(HWND w)
     y += S(12);
     ctl(L"BUTTON", L"Start with Windows", WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, x, y, cw, rh, IDC_AUTOSTART, g_font);
     y += rh + S(16);
+    ctl(L"BUTTON", L"Bypass…", WS_TABSTOP | BS_PUSHBUTTON, x, y, S(100), S(30), IDC_BYPASS, g_font);
     ctl(L"BUTTON", L"Exit", WS_TABSTOP | BS_PUSHBUTTON, x + cw - S(100), y, S(100), S(30), IDC_EXIT, g_font);
     y += S(30) + S(16);
 
@@ -946,6 +1002,7 @@ static void ui_create_controls(HWND w)
 }
 
 static void do_exit();
+static void open_bypass();
 
 static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -970,6 +1027,7 @@ static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         if (id >= IDC_RADIO0 && id <= IDC_RADIO4 && HIWORD(wp) == BN_CLICKED) apply_level(id - IDC_RADIO0);
         else if ((id == IDC_MODE_GAMES || id == IDC_MODE_ALWAYS) && HIWORD(wp) == BN_CLICKED) apply_mode(id - IDC_MODE_GAMES);
         else if (id == IDC_AUTOSTART) { set_autostart(SendDlgItemMessageW(w, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED); ui_sync(); }
+        else if (id == IDC_BYPASS) open_bypass();
         else if (id == IDC_EXIT) do_exit();
         else if (id == IDCANCEL) DestroyWindow(w);
         return 0;
@@ -1004,6 +1062,191 @@ static void open_ui()
     SetForegroundWindow(g_ui);
 }
 
+// ---------------------------------------------------------------------------
+// Bypass window: list of programs without overlay, "Add…" and "Delete".
+// ---------------------------------------------------------------------------
+static void bp_fill(HWND w, const std::wstring& select = std::wstring())
+{
+    HWND lb = GetDlgItem(w, IDC_BP_LIST);
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+    std::vector<std::wstring> list;
+    {
+        std::lock_guard<std::mutex> lk(g_bypass_mtx);
+        list = g_bypass;
+    }
+    for (auto& n : list) {
+        LRESULT i = SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)n.c_str());
+        if (!select.empty() && _wcsicmp(n.c_str(), select.c_str()) == 0)
+            SendMessageW(lb, LB_SETCURSEL, (WPARAM)i, 0);
+    }
+    EnableWindow(GetDlgItem(w, IDC_BP_DELETE), SendMessageW(lb, LB_GETCURSEL, 0, 0) != LB_ERR);
+}
+
+static void bp_add(HWND w)
+{
+    std::vector<wchar_t> buf(32768, 0);
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = w;
+    ofn.lpstrFilter = L"Programs (*.exe)\0*.exe\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = (DWORD)buf.size();
+    ofn.lpstrTitle = L"Add a program to the bypass list";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_EXPLORER |
+                OFN_ALLOWMULTISELECT | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    // One file: buf = full path. Several: buf = folder \0 name \0 name \0 \0.
+    std::vector<std::wstring> names;
+    const wchar_t* first = buf.data();
+    const wchar_t* next = first + wcslen(first) + 1;
+    if (!*next) {
+        const wchar_t* slash = wcsrchr(first, L'\\');
+        names.push_back(slash ? slash + 1 : first);
+    } else {
+        for (; *next; next += wcslen(next) + 1) names.push_back(next);
+    }
+
+    std::wstring last;
+    {
+        std::lock_guard<std::mutex> lk(g_bypass_mtx);
+        for (auto& n : names) {
+            if (n.empty()) continue;
+            last = n;
+            bool dup = false;
+            for (auto& e : g_bypass)
+                if (_wcsicmp(e.c_str(), n.c_str()) == 0) { dup = true; break; }
+            if (!dup) g_bypass.push_back(n);
+        }
+        std::sort(g_bypass.begin(), g_bypass.end(), [](const std::wstring& a, const std::wstring& b) {
+            return _wcsicmp(a.c_str(), b.c_str()) < 0;
+        });
+    }
+    save_bypass();
+    for (auto& n : names) log_line(L"bypass add %ls", n.c_str());
+    bp_fill(w, last);
+}
+
+static void bp_delete(HWND w)
+{
+    HWND lb = GetDlgItem(w, IDC_BP_LIST);
+    LRESULT i = SendMessageW(lb, LB_GETCURSEL, 0, 0);
+    if (i == LB_ERR) return;
+    LRESULT len = SendMessageW(lb, LB_GETTEXTLEN, (WPARAM)i, 0);
+    if (len == LB_ERR) return;
+    std::wstring name((size_t)len + 1, 0);
+    SendMessageW(lb, LB_GETTEXT, (WPARAM)i, (LPARAM)&name[0]);
+    name.resize(wcslen(name.c_str()));
+    {
+        std::lock_guard<std::mutex> lk(g_bypass_mtx);
+        g_bypass.erase(std::remove_if(g_bypass.begin(), g_bypass.end(), [&](const std::wstring& e) {
+            return _wcsicmp(e.c_str(), name.c_str()) == 0;
+        }), g_bypass.end());
+    }
+    save_bypass();
+    log_line(L"bypass delete %ls", name.c_str());
+    bp_fill(w);
+    // Keep a row selected so several entries can be deleted in a row.
+    LRESULT n = SendMessageW(lb, LB_GETCOUNT, 0, 0);
+    if (n > 0) {
+        SendMessageW(lb, LB_SETCURSEL, (WPARAM)std::min<LRESULT>(i, n - 1), 0);
+        EnableWindow(GetDlgItem(w, IDC_BP_DELETE), TRUE);
+    }
+}
+
+static void bp_create_controls(HWND w)
+{
+    int dpi = (int)window_dpi(w);
+    if (g_bp_font) DeleteObject(g_bp_font);
+    NONCLIENTMETRICSW ncm = { sizeof(ncm) };
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+    ncm.lfMessageFont.lfHeight = -MulDiv(10, dpi, 72);
+    g_bp_font = CreateFontIndirectW(&ncm.lfMessageFont);
+
+    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
+    int x = S(16), y = S(14), cw = S(340), bw = S(90), bh = S(30), lh = S(240);
+    auto ctl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, DWORD exstyle,
+                   int cx, int cy, int cww, int chh, int id) {
+        HWND c = CreateWindowExW(exstyle, cls, text, WS_CHILD | WS_VISIBLE | style, cx, cy, cww, chh, w,
+                                 (HMENU)(INT_PTR)id, g_inst, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)g_bp_font, TRUE);
+    };
+
+    ctl(L"STATIC", L"The overlay is never shown for these programs:", 0, 0, x, y, cw, S(22), IDC_BP_TEXT);
+    y += S(26);
+    ctl(L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_WANTKEYBOARDINPUT, WS_EX_CLIENTEDGE,
+        x, y, cw, lh, IDC_BP_LIST);
+    y += lh + S(12);
+    ctl(L"BUTTON", L"Add…", WS_TABSTOP | BS_PUSHBUTTON, 0, x, y, bw, bh, IDC_BP_ADD);
+    ctl(L"BUTTON", L"Delete", WS_TABSTOP | BS_PUSHBUTTON, 0, x + bw + S(8), y, bw, bh, IDC_BP_DELETE);
+    ctl(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 0, x + cw - bw, y, bw, bh, IDC_BP_CLOSE);
+    y += bh + S(14);
+
+    RECT rc = { 0, 0, x * 2 + cw, y };
+    AdjustWindowRectEx(&rc, GetWindowLongW(w, GWL_STYLE), FALSE, GetWindowLongW(w, GWL_EXSTYLE));
+    SetWindowPos(w, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
+    bp_fill(w);
+}
+
+static LRESULT CALLBACK bp_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE:
+        bp_create_controls(w);
+        return 0;
+    case WM_DPICHANGED: {
+        for (HWND c = GetWindow(w, GW_CHILD); c; ) { HWND n = GetWindow(c, GW_HWNDNEXT); DestroyWindow(c); c = n; }
+        RECT* r = (RECT*)lp;
+        SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
+        bp_create_controls(w);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+        SetBkMode((HDC)wp, TRANSPARENT);
+        return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+    case WM_VKEYTOITEM:
+        // Del key in the list deletes the selected program.
+        if (LOWORD(wp) == VK_DELETE) { bp_delete(w); return -2; }
+        return -1;
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == IDC_BP_LIST && HIWORD(wp) == LBN_SELCHANGE)
+            EnableWindow(GetDlgItem(w, IDC_BP_DELETE),
+                         SendDlgItemMessageW(w, IDC_BP_LIST, LB_GETCURSEL, 0, 0) != LB_ERR);
+        else if (id == IDC_BP_ADD) bp_add(w);
+        else if (id == IDC_BP_DELETE) bp_delete(w);
+        else if (id == IDC_BP_CLOSE || id == IDCANCEL) DestroyWindow(w);
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(w);
+        return 0;
+    case WM_DESTROY:
+        g_bp = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+static void open_bypass()
+{
+    if (g_bp) {
+        ShowWindow(g_bp, SW_SHOWNORMAL);
+        SetForegroundWindow(g_bp);
+        return;
+    }
+    g_bp = CreateWindowExW(0, BP_CLASS, L"Bypass – " APP_NAME, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                           CW_USEDEFAULT, CW_USEDEFAULT, 400, 400, nullptr, nullptr, g_inst, nullptr);
+    if (!g_bp) return;
+    RECT wr, wa;
+    GetWindowRect(g_bp, &wr);
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    SetWindowPos(g_bp, nullptr, wa.left + ((wa.right - wa.left) - (wr.right - wr.left)) / 2,
+                 wa.top + ((wa.bottom - wa.top) - (wr.bottom - wr.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    ShowWindow(g_bp, SW_SHOWNORMAL);
+    SetForegroundWindow(g_bp);
+}
+
 static void do_exit()
 {
     log_line(L"exit");
@@ -1011,6 +1254,7 @@ static void do_exit()
     if (g_overlay_tid) PostThreadMessageW(g_overlay_tid, WM_QUIT, 0, 0);
     if (g_overlay_thread.joinable()) g_overlay_thread.join();
     tray_remove();
+    if (g_bp) DestroyWindow(g_bp);
     if (g_ui) DestroyWindow(g_ui);
     DestroyWindow(g_msgwnd);
 }
@@ -1040,6 +1284,7 @@ static LRESULT CALLBACK main_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if (id == IDM_MODE_GAMES || id == IDM_MODE_ALWAYS) apply_mode(id - IDM_MODE_GAMES);
         else if (id == IDM_AUTOSTART) { set_autostart(!autostart_enabled()); ui_sync(); }
         else if (id == IDM_OPEN) open_ui();
+        else if (id == IDM_BYPASS) open_bypass();
         else if (id == IDM_EXIT) do_exit();
         return 0;
     }
@@ -1124,8 +1369,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
         }
     }
     g_mode = reg_dword(L"Mode", MODE_GAMES) == MODE_ALWAYS ? MODE_ALWAYS : MODE_GAMES;
+    load_bypass();
     write_mangohud_config();
-    log_line(L"start (level %d, mode %d)", g_level.load(), g_mode.load());
+    log_line(L"start (level %d, mode %d, %d bypassed)", g_level.load(), g_mode.load(), (int)g_bypass.size());
     lt_log_hook = nvml_log_hook;
 
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
@@ -1150,6 +1396,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     uc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     uc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
     RegisterClassExW(&uc);
+
+    WNDCLASSEXW bc = { sizeof(bc) };
+    bc.lpfnWndProc = bp_proc;
+    bc.hInstance = inst;
+    bc.lpszClassName = BP_CLASS;
+    bc.hIcon = big;
+    bc.hIconSm = small;
+    bc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    bc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+    RegisterClassExW(&bc);
 
     WNDCLASSEXW oc = { sizeof(oc) };
     oc.lpfnWndProc = overlay_proc;
@@ -1183,6 +1439,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
         if (g_ui && IsDialogMessageW(g_ui, &m)) continue;
+        if (g_bp && IsDialogMessageW(g_bp, &m)) continue;
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
