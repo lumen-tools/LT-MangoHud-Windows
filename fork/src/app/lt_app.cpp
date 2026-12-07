@@ -68,10 +68,10 @@ enum { MODE_GAMES = 0, MODE_ALWAYS = 1 };
 enum {
     IDM_LEVEL0 = 1000, IDM_LEVEL1, IDM_LEVEL2, IDM_LEVEL3, IDM_LEVEL4,
     IDM_MODE_GAMES = 1050, IDM_MODE_ALWAYS,
-    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS,
+    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS, IDM_LS_SHOW,
     IDC_RADIO0 = 2000, IDC_RADIO1, IDC_RADIO2, IDC_RADIO3, IDC_RADIO4,
     IDC_MODE_GAMES = 2050, IDC_MODE_ALWAYS,
-    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS,
+    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS, IDC_LS_SHOW,
     IDC_BP_TEXT = 2200, IDC_BP_LIST, IDC_BP_ADD, IDC_BP_DELETE, IDC_BP_CLOSE,
 };
 
@@ -94,6 +94,10 @@ static UINT g_taskbar_created;
 static std::wstring g_cfg_dir;
 static std::atomic<int> g_level{2};
 static std::atomic<int> g_mode{MODE_GAMES};
+// While Lossless Scaling scales a game: show the overlay in its picture
+// (needs "DXGI" capture in Lossless Scaling) or hide it.
+static std::atomic<bool> g_ls_show{true};
+#define LS_SHOW_TEXT L"Show while Lossless Scaling scales (needs DXGI capture)"
 static std::atomic<bool> g_quit{false};
 static DWORD g_overlay_tid = 0;
 static std::thread g_overlay_thread;
@@ -884,30 +888,8 @@ static void overlay_main()
     LARGE_INTEGER next_frame;
     QueryPerformanceCounter(&next_frame);
 
-    // Diagnostics: once per second while a game is shown, log what the
-    // overlay loop did (to find out why it stalls over scaled games).
-    struct {
-        ULONGLONG start = 0, last_frames = 0;
-        unsigned loops = 0, frames = 0, max_gap = 0, max_loop = 0;
-        unsigned ok = 0, busy = 0, err = 0;
-        unsigned sec[8] = {};   // longest time (ms) per part of the loop
-        unsigned long last_err = 0;
-    } dg;
-    LARGE_INTEGER loop_t0;
-    QueryPerformanceCounter(&loop_t0);
-
     ULONGLONG caps_start = GetTickCount64(), caps_last = 0;
-    LARGE_INTEGER sec_t;
-    auto sec_mark = [&](int i) {
-        LARGE_INTEGER t;
-        QueryPerformanceCounter(&t);
-        unsigned ms = (unsigned)((t.QuadPart - sec_t.QuadPart) * 1000 / qf.QuadPart);
-        if (ms > dg.sec[i]) dg.sec[i] = ms;
-        sec_t = t;
-    };
     while (!g_quit.load()) {
-        QueryPerformanceCounter(&loop_t0);
-        sec_t = loop_t0;
         // Sensors become known shortly after start (first samples): re-check
         // for the first minute and hide values this PC does not report.
         {
@@ -926,7 +908,6 @@ static void overlay_main()
                 }
             }
         }
-        sec_mark(0);
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) g_quit = true;
             TranslateMessage(&m);
@@ -935,7 +916,6 @@ static void overlay_main()
         if (g_quit.load()) break;
 
         ULONGLONG now = GetTickCount64();
-        sec_mark(1);
         if (now - last_pick >= 250) {
             last_pick = now;
             tgt = pick_target(gfx.hwnd);
@@ -951,9 +931,8 @@ static void overlay_main()
                 last_topmost = 0;
             }
         }
-        sec_mark(2);
 
-        bool want = tgt.show && g_level.load() > 0;
+        bool want = tgt.show && g_level.load() > 0 && !(ls_wnd && !g_ls_show.load());
         if (!want) {
             if (visible) { ShowWindow(gfx.hwnd, SW_HIDE); visible = false; }
             if (tgt.pid) lt_etw::drain(tgt.pid);
@@ -993,7 +972,6 @@ static void overlay_main()
             sw_stats.n_frames_since_update = 0;
             sw_stats.last_fps_update = os_time_get_nano();
         }
-        sec_mark(3);
         {
             std::lock_guard<std::mutex> lk(notifier.mutex);
             std::vector<uint64_t> frames;
@@ -1001,13 +979,6 @@ static void overlay_main()
                 last_desktop_draw = now;
             else
                 frames = lt_etw::drain(tgt.pid);
-            if (!tgt.desktop) {
-                if (!frames.empty()) {
-                    if (dg.last_frames && now - dg.last_frames > dg.max_gap) dg.max_gap = (unsigned)(now - dg.last_frames);
-                    dg.last_frames = now;
-                    dg.frames += (unsigned)frames.size();
-                }
-            }
             for (uint64_t ft : frames)
                 update_hud_info_with_frametime(sw_stats, params, vendor, ft);
             if (!frames.empty()) {
@@ -1056,7 +1027,6 @@ static void overlay_main()
             ImGui::Render();
         }
 
-        sec_mark(4);
         // Shrink the overlay window to the area the HUD actually covers. A
         // transparent window over the whole screen made Windows blend the full
         // screen for every frame, which stalled the overlay for seconds over
@@ -1082,44 +1052,13 @@ static void overlay_main()
 
         if (!gfx.rtv) gfx.resize(ow, oh);
         if (!gfx.rtv) { Sleep(50); continue; }
-        sec_mark(5);
         const float clear[4] = { 0, 0, 0, 0 };
         gfx.ctx->OMSetRenderTargets(1, &gfx.rtv, nullptr);
         gfx.ctx->ClearRenderTargetView(gfx.rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         // Never block on the display; if it has not taken the last frames
         // yet, skip this one.
-        sec_mark(6);
-        HRESULT phr = gfx.sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-        sec_mark(7);
-        if (!tgt.desktop) {
-            if (SUCCEEDED(phr) && phr != DXGI_STATUS_OCCLUDED) dg.ok++;
-            else if (phr == DXGI_ERROR_WAS_STILL_DRAWING) dg.busy++;
-            else { dg.err++; dg.last_err = (unsigned long)phr; }
-            dg.loops++;
-            LARGE_INTEGER lt;
-            QueryPerformanceCounter(&lt);
-            unsigned loop_ms = (unsigned)((lt.QuadPart - loop_t0.QuadPart) * 1000 / qf.QuadPart);
-            if (loop_ms > dg.max_loop) dg.max_loop = loop_ms;
-            if (!dg.start) dg.start = now;
-            if (now - dg.start >= 1000) {
-                RECT fr = {};
-                HWND fg = GetForegroundWindow();
-                if (fg) GetWindowRect(fg, &fr);
-                log_line(L"diag pid %lu rect %ldx%ld fg %ldx%ld etw %d/s: loops %u frames %u maxgap %ums "
-                         L"maxloop %ums present ok %u busy %u err %u (0x%08lx) lost %lu",
-                         (unsigned long)tgt.pid, (long)ow, (long)oh,
-                         fr.right - fr.left, fr.bottom - fr.top, lt_etw::presents_last_second(tgt.pid),
-                         dg.loops, dg.frames, dg.max_gap, dg.max_loop, dg.ok, dg.busy, dg.err,
-                         dg.last_err, lt_etw::events_lost());
-                log_line(L"diag max ms: sensors %u msg %u pick %u pos %u hud %u size %u draw %u present %u",
-                         dg.sec[0], dg.sec[1], dg.sec[2], dg.sec[3], dg.sec[4], dg.sec[5], dg.sec[6], dg.sec[7]);
-                ULONGLONG lf = dg.last_frames;
-                dg = {};
-                dg.last_frames = lf;
-                dg.start = now;
-            }
-        }
+        gfx.sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
 
         {
             DEVMODEW dm = { };
@@ -1138,7 +1077,10 @@ static void overlay_main()
             }
             LARGE_INTEGER t;
             QueryPerformanceCounter(&t);
-            next_frame.QuadPart += qf.QuadPart / hz;
+            // While Lossless Scaling scales, Windows' compositor is the bottleneck:
+            // fewer overlay frames leave it more room and cause fewer stalls.
+            DWORD rate = ls_wnd ? std::min<DWORD>(hz, 30) : hz;
+            next_frame.QuadPart += qf.QuadPart / rate;
             if (next_frame.QuadPart < t.QuadPart) next_frame = t;   // fell behind: don't catch up
             LONGLONG wait_100ns = (next_frame.QuadPart - t.QuadPart) * 10000000 / qf.QuadPart;
             if (wait_100ns > 0) {
@@ -1351,6 +1293,15 @@ static void ui_sync()
     for (int i = 0; i < 2; i++)
         SendDlgItemMessageW(g_ui, IDC_MODE_GAMES + i, BM_SETCHECK, i == g_mode.load() ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_ui, IDC_AUTOSTART, BM_SETCHECK, autostart_enabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(g_ui, IDC_LS_SHOW, BM_SETCHECK, g_ls_show.load() ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+static void apply_ls_show(bool on)
+{
+    g_ls_show = on;
+    set_reg_dword(L"ShowInLosslessScaling", on ? 1 : 0);
+    ui_sync();
+    log_line(L"show while Lossless Scaling scales: %d", on ? 1 : 0);
 }
 
 static void apply_level(int level)
@@ -1383,6 +1334,7 @@ static void show_menu()
     for (int i = 0; i < 2; i++)
         AppendMenuW(m, MF_STRING, IDM_MODE_GAMES + i, kModeNames[i]);
     CheckMenuRadioItem(m, IDM_MODE_GAMES, IDM_MODE_ALWAYS, IDM_MODE_GAMES + g_mode.load(), MF_BYCOMMAND);
+    AppendMenuW(m, MF_STRING | (g_ls_show.load() ? MF_CHECKED : 0), IDM_LS_SHOW, LS_SHOW_TEXT);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
     AppendMenuW(m, MF_STRING, IDM_BYPASS, L"Bypass…");
@@ -1441,6 +1393,9 @@ static void ui_create_controls(HWND w)
         y += rh;
     }
     y += S(12);
+    ctl(L"BUTTON", LS_SHOW_TEXT, WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX | BS_MULTILINE,
+        x + S(8), y, cw, rh * 2, IDC_LS_SHOW, g_font);
+    y += rh * 2 + S(12);
     ctl(L"BUTTON", L"Start with Windows", WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, x, y, cw, rh, IDC_AUTOSTART, g_font);
     y += rh + S(16);
     ctl(L"BUTTON", L"Bypass…", WS_TABSTOP | BS_PUSHBUTTON, x, y, S(100), S(30), IDC_BYPASS, g_font);
@@ -1479,6 +1434,7 @@ static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if ((id == IDC_MODE_GAMES || id == IDC_MODE_ALWAYS) && HIWORD(wp) == BN_CLICKED) apply_mode(id - IDC_MODE_GAMES);
         else if (id == IDC_AUTOSTART) { set_autostart(SendDlgItemMessageW(w, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED); ui_sync(); }
         else if (id == IDC_BYPASS) open_bypass();
+        else if (id == IDC_LS_SHOW) apply_ls_show(SendDlgItemMessageW(w, IDC_LS_SHOW, BM_GETCHECK, 0, 0) == BST_CHECKED);
         else if (id == IDC_EXIT) do_exit();
         else if (id == IDCANCEL) DestroyWindow(w);
         return 0;
@@ -1738,6 +1694,7 @@ static LRESULT CALLBACK main_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if (id == IDM_AUTOSTART) { set_autostart(!autostart_enabled()); ui_sync(); }
         else if (id == IDM_OPEN) open_ui();
         else if (id == IDM_BYPASS) open_bypass();
+        else if (id == IDM_LS_SHOW) apply_ls_show(!g_ls_show.load());
         else if (id == IDM_EXIT) do_exit();
         return 0;
     }
@@ -1827,6 +1784,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
         }
     }
     g_mode = reg_dword(L"Mode", MODE_GAMES) == MODE_ALWAYS ? MODE_ALWAYS : MODE_GAMES;
+    g_ls_show = reg_dword(L"ShowInLosslessScaling", 1) != 0;
     load_bypass();
     write_mangohud_config();
     log_line(L"start (level %d, mode %d, %d bypassed)", g_level.load(), g_mode.load(), (int)g_bypass.size());
