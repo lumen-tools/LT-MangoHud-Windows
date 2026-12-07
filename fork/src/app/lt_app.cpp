@@ -609,7 +609,12 @@ static target_t pick_target_impl(HWND own_overlay)
                 int w = cr.right - cr.left, h = cr.bottom - cr.top;
                 if (w >= 640 && h >= 400) {
                     is_game = true;
-                    game_rect = { tl.x, tl.y, tl.x + w, tl.y + h };
+                    RECT client = { tl.x, tl.y, tl.x + w, tl.y + h };
+                    // Maximized windows reach past the screen edges by their
+                    // (invisible) border; with a custom title bar that part is
+                    // client area too. Keep the overlay on the visible screen,
+                    // otherwise its top rows are cut off.
+                    if (!IntersectRect(&game_rect, &client, &mon)) game_rect = client;
                 }
             }
         }
