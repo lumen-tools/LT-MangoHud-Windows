@@ -882,7 +882,9 @@ static void overlay_main()
                     sw_stats.fps = 0;
                     fps = 0;
                 }
-                if (now - last_hw >= 500) {
+                // Only while no frames arrive: otherwise MangoHud's own
+                // updater thread does this, and both at once corrupted memory.
+                if (now - last_frame > 1000 && now - last_hw >= 500) {
                     last_hw = now;
                     update_hw_info(params, vendor);
                     // MangoHud refreshes these only while frames arrive.
