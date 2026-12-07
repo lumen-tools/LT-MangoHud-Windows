@@ -38,6 +38,7 @@ When reporting a problem, please attach `%APPDATA%\MangoHud\app.log` and a scree
 
 - Games in **true exclusive fullscreen** cover the overlay. Borderless or windowed fullscreen works.
 - Outside of games (with "Show always"), the FPS counter shows 0.
+- **Lossless Scaling**: use the capture API **WGC**. The game runs normally, but while Lossless Scaling scales, the overlay itself can stutter or freeze for a moment, because Windows (DWM) is under heavy load then. Avoid **DXGI**: it captures the whole screen, so every overlay update counts as a new frame, and Lossless Scaling shows a wrong base frame rate and paces frames unevenly.
 
 ## Build
 
