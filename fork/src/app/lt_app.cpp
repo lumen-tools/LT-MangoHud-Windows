@@ -645,6 +645,35 @@ static LRESULT CALLBACK overlay_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(w, msg, wp, lp);
 }
 
+// The adapter that drives the primary monitor (logged once).
+static IDXGIAdapter1* display_adapter()
+{
+    IDXGIFactory1* f = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f)) || !f) return nullptr;
+    HMONITOR primary = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    IDXGIAdapter1* found = nullptr;
+    IDXGIAdapter1* a = nullptr;
+    for (UINT i = 0; !found && f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+        IDXGIOutput* o = nullptr;
+        for (UINT j = 0; !found && a->EnumOutputs(j, &o) != DXGI_ERROR_NOT_FOUND; j++) {
+            DXGI_OUTPUT_DESC od;
+            if (SUCCEEDED(o->GetDesc(&od)) && od.Monitor == primary) {
+                found = a;
+                found->AddRef();
+            }
+            o->Release();
+        }
+        a->Release();
+    }
+    f->Release();
+    DXGI_ADAPTER_DESC1 d;
+    if (found && SUCCEEDED(found->GetDesc1(&d)))
+        log_line(L"overlay GPU: %ls", d.Description);
+    else
+        log_line(L"overlay GPU: Windows default");
+    return found;
+}
+
 struct overlay_gfx {
     HWND hwnd = nullptr;
     ID3D11Device* dev = nullptr;
@@ -679,8 +708,20 @@ struct overlay_gfx {
 
         UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         D3D_FEATURE_LEVEL lvl;
-        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
-                                       D3D11_SDK_VERSION, &dev, &lvl, &ctx);
+        // Draw on the GPU the screen is connected to. On laptops with two
+        // GPUs Windows may otherwise pick the gaming GPU, which is fully
+        // busy with the game and Lossless Scaling: the overlay then waited
+        // up to seconds for its turn, and every frame had to be copied over
+        // to the other GPU as well.
+        HRESULT hr = E_FAIL;
+        if (IDXGIAdapter1* disp = display_adapter()) {
+            hr = D3D11CreateDevice(disp, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0,
+                                   D3D11_SDK_VERSION, &dev, &lvl, &ctx);
+            disp->Release();
+        }
+        if (FAILED(hr))
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
+                                   D3D11_SDK_VERSION, &dev, &lvl, &ctx);
         if (FAILED(hr))
             hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0,
                                    D3D11_SDK_VERSION, &dev, &lvl, &ctx);
