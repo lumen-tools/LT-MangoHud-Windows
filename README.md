@@ -11,6 +11,7 @@ Pick a level from 1 to 4, the same levels as the Steam Deck's performance overla
 - **Show only in games** or **Show always**
 - **Tray icon**: right-click for the menu, left-click for a small settings window
 - **Start with Windows**, without a UAC prompt (scheduled task)
+- **Bypass**: add any program (.exe) to a list, and the overlay is never shown for it, for the programs it starts (for example the emulators a launcher like RetroBat starts) or for programs in its folder. Open it with the "Bypass…" button in the settings window or in the tray menu; "Add…" picks an .exe, "Delete" removes the selected one
 - FPS and frame-time graph
 - GPU load, temperature, clocks, power and VRAM; CPU load, clock and power; RAM, battery and more
 - Values your hardware does not report are hidden automatically
@@ -37,6 +38,7 @@ When reporting a problem, please attach `%APPDATA%\MangoHud\app.log` and a scree
 
 - Games in **true exclusive fullscreen** cover the overlay. Borderless or windowed fullscreen works.
 - Outside of games (with "Show always"), the FPS counter shows 0.
+- **Lossless Scaling**: use the capture API **WGC**. The game runs normally, but while Lossless Scaling scales, the overlay itself can stutter or freeze for a moment, because Windows (DWM) is under heavy load then. Avoid **DXGI**: it captures the whole screen, so every overlay update counts as a new frame, and Lossless Scaling shows a wrong base frame rate and paces frames unevenly.
 
 ## Build
 

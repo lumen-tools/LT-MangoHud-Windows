@@ -93,6 +93,10 @@ void init_spdlog()
 
 void update_hw_info(const struct overlay_params& params, uint32_t vendorID)
 {
+   // Called from the hw updater thread and from the app's overlay thread:
+   // never run twice at the same time (graph_data, GPU and CPU stats).
+   static std::mutex update_mtx;
+   std::lock_guard<std::mutex> update_lk(update_mtx);
    auto real_params = get_params();
    if (real_params->enabled[OVERLAY_PARAM_ENABLED_fan])
       update_fan();

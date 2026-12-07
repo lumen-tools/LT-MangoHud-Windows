@@ -4,13 +4,16 @@
 // Windows' own present events (ETW), like PresentMon.
 //
 // UI: tray icon (right-click menu) + small settings window with the same
-// options: overlay level 0-4, show always / only in games, start with Windows.
+// options: overlay level 0-4, show always / only in games, start with Windows,
+// and a "Bypass" list of programs (.exe) that never get the overlay.
 
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <dwmapi.h>
+#include <dbghelp.h>
 #include <tlhelp32.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
@@ -50,6 +53,7 @@ extern float frametime;
 #define WND_CLASS   L"LTMangoHudWindowsTray"
 #define UI_CLASS    L"LTMangoHudWindowsSettings"
 #define OVL_CLASS   L"LTMangoHudWindowsOverlay"
+#define BP_CLASS    L"LTMangoHudWindowsBypass"
 #define REG_KEY     L"Software\\LT MangoHud Windows"
 #define RUN_KEY     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define RUN_VALUE   L"LT MangoHud Windows"
@@ -64,10 +68,11 @@ enum { MODE_GAMES = 0, MODE_ALWAYS = 1 };
 enum {
     IDM_LEVEL0 = 1000, IDM_LEVEL1, IDM_LEVEL2, IDM_LEVEL3, IDM_LEVEL4,
     IDM_MODE_GAMES = 1050, IDM_MODE_ALWAYS,
-    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT,
+    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS,
     IDC_RADIO0 = 2000, IDC_RADIO1, IDC_RADIO2, IDC_RADIO3, IDC_RADIO4,
     IDC_MODE_GAMES = 2050, IDC_MODE_ALWAYS,
-    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2,
+    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS,
+    IDC_BP_TEXT = 2200, IDC_BP_LIST, IDC_BP_ADD, IDC_BP_DELETE, IDC_BP_CLOSE,
 };
 
 static const wchar_t* kLevelNames[5] = {
@@ -83,8 +88,8 @@ static const wchar_t* kModeNames[2] = {
 };
 
 static HINSTANCE g_inst;
-static HWND g_msgwnd, g_ui;
-static HFONT g_font, g_font_bold;
+static HWND g_msgwnd, g_ui, g_bp;
+static HFONT g_font, g_font_bold, g_bp_font;
 static UINT g_taskbar_created;
 static std::wstring g_cfg_dir;
 static std::atomic<int> g_level{2};
@@ -282,6 +287,49 @@ static void write_mangohud_config()
 }
 
 // ===========================================================================
+// Bypass list: programs that never get the overlay.
+// Stored in HKCU\Software\LT MangoHud Windows, value "Bypass" (REG_MULTI_SZ),
+// as full paths, e.g. "C:\RetroBat\retrobat.exe". A program counts as
+// bypassed when
+//   - its exe name is on the list,
+//   - it was started by a program on the list (launchers such as RetroBat
+//     start EmulationStation and the emulators as separate programs), or
+//   - it is in the folder of a program on the list, or a subfolder of it.
+// ===========================================================================
+static std::mutex g_bypass_mtx;
+static std::vector<std::wstring> g_bypass;   // full paths (older entries: file name only)
+
+static void load_bypass()
+{
+    std::vector<std::wstring> list;
+    DWORD sz = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, REG_KEY, L"Bypass", RRF_RT_REG_MULTI_SZ, nullptr, nullptr, &sz) == ERROR_SUCCESS && sz) {
+        std::vector<wchar_t> buf(sz / sizeof(wchar_t) + 2, 0);
+        DWORD sz2 = (DWORD)(buf.size() * sizeof(wchar_t));
+        if (RegGetValueW(HKEY_CURRENT_USER, REG_KEY, L"Bypass", RRF_RT_REG_MULTI_SZ, nullptr, buf.data(), &sz2) == ERROR_SUCCESS) {
+            for (const wchar_t* p = buf.data(); *p; p += wcslen(p) + 1)
+                list.push_back(p);
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_bypass_mtx);
+    g_bypass = list;
+}
+
+static void save_bypass()
+{
+    std::wstring data;
+    {
+        std::lock_guard<std::mutex> lk(g_bypass_mtx);
+        for (auto& n : g_bypass) { data += n; data.push_back(0); }
+    }
+    data.push_back(0);
+    if (data.size() == 1) data.push_back(0);   // empty list: two terminators
+    RegSetKeyValueW(HKEY_CURRENT_USER, REG_KEY, L"Bypass", REG_MULTI_SZ, data.data(),
+                    (DWORD)(data.size() * sizeof(wchar_t)));
+}
+
+
+// ===========================================================================
 // Game detection
 // ===========================================================================
 static const wchar_t* kNotGames[] = {
@@ -305,29 +353,140 @@ static const wchar_t* kNotGames[] = {
 
 // Exe names come from a process snapshot, so no handle to the game is needed
 // (anti-cheat protected games refuse handles).
-static std::wstring process_name(DWORD pid)
-{
-    static std::unordered_map<DWORD, std::wstring> cache;
-    static ULONGLONG cache_time = 0;
-    auto it = cache.find(pid);
-    if (it != cache.end() && GetTickCount64() - cache_time < 5000) return it->second;
+// Overlay thread only.
+struct proc_entry {
+    std::wstring name;     // lower case
+    DWORD parent = 0;
+    bool path_known = false;
+    std::wstring path;     // full exe path, lower case ("" if Windows refuses it)
+};
+static std::unordered_map<DWORD, proc_entry> g_procs;
 
-    cache.clear();
-    cache_time = GetTickCount64();
+static proc_entry* proc_lookup(DWORD pid)
+{
+    static ULONGLONG snap_time = 0;
+    auto it = g_procs.find(pid);
+    if (it != g_procs.end() && GetTickCount64() - snap_time < 5000) return &it->second;
+
+    g_procs.clear();
+    snap_time = GetTickCount64();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap != INVALID_HANDLE_VALUE) {
         PROCESSENTRY32W pe = { sizeof(pe) };
         if (Process32FirstW(snap, &pe)) {
             do {
-                std::wstring n = pe.szExeFile;
-                for (auto& c : n) c = (wchar_t)towlower(c);
-                cache[pe.th32ProcessID] = n;
+                proc_entry e;
+                e.name = pe.szExeFile;
+                for (auto& c : e.name) c = (wchar_t)towlower(c);
+                e.parent = pe.th32ParentProcessID;
+                g_procs[pe.th32ProcessID] = e;
             } while (Process32NextW(snap, &pe));
         }
         CloseHandle(snap);
     }
-    it = cache.find(pid);
-    return it != cache.end() ? it->second : std::wstring();
+    it = g_procs.find(pid);
+    return it != g_procs.end() ? &it->second : nullptr;
+}
+
+static std::wstring process_name(DWORD pid)
+{
+    proc_entry* e = proc_lookup(pid);
+    return e ? e->name : std::wstring();
+}
+
+static const std::wstring& process_path(DWORD pid)
+{
+    static const std::wstring empty;
+    proc_entry* e = proc_lookup(pid);
+    if (!e) return empty;
+    if (!e->path_known) {
+        e->path_known = true;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (h) {
+            wchar_t buf[MAX_PATH * 2];
+            DWORD n = MAX_PATH * 2;
+            if (QueryFullProcessImageNameW(h, 0, buf, &n)) {
+                e->path.assign(buf, n);
+                for (auto& c : e->path) c = (wchar_t)towlower(c);
+            }
+            CloseHandle(h);
+        }
+    }
+    return e->path;
+}
+
+static std::wstring lower(std::wstring s)
+{
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+// Folders too general to bypass everything inside them (a program added from
+// C:\, Program Files, Downloads, ...): there only the program itself counts.
+static bool folder_rule_allowed(const std::wstring& dir)
+{
+    if (dir.size() <= 3) return false;   // "c:" or "c:\"
+    static std::vector<std::wstring> general;
+    if (general.empty()) {
+        const KNOWNFOLDERID* ids[] = {
+            &FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86, &FOLDERID_ProgramFilesCommon,
+            &FOLDERID_ProgramFilesCommonX86, &FOLDERID_Windows, &FOLDERID_System, &FOLDERID_SystemX86,
+            &FOLDERID_Desktop, &FOLDERID_PublicDesktop, &FOLDERID_Downloads, &FOLDERID_Documents,
+            &FOLDERID_Profile, &FOLDERID_ProgramData, &FOLDERID_UserProgramFiles,
+            &FOLDERID_LocalAppData, &FOLDERID_RoamingAppData,
+        };
+        for (auto id : ids) {
+            std::wstring f = lower(known_folder(*id));
+            while (!f.empty() && f.back() == L'\\') f.pop_back();
+            if (!f.empty()) general.push_back(f);
+        }
+        general.push_back(L"");   // marks the list as filled, even if no folder was found
+    }
+    for (auto& g : general)
+        if (!g.empty() && g == dir) return false;
+    return true;
+}
+
+// Overlay thread only.
+static bool is_bypassed(DWORD pid)
+{
+    struct rule { std::wstring name, dir; };
+    std::vector<rule> rules;
+    {
+        std::lock_guard<std::mutex> lk(g_bypass_mtx);
+        if (g_bypass.empty()) return false;
+        for (auto& b : g_bypass) {
+            std::wstring l = lower(b);
+            size_t slash = l.find_last_of(L'\\');
+            rule r;
+            r.name = slash == std::wstring::npos ? l : l.substr(slash + 1);
+            if (slash != std::wstring::npos) {
+                std::wstring d = l.substr(0, slash);
+                if (folder_rule_allowed(d)) r.dir = d + L"\\";
+            }
+            rules.push_back(r);
+        }
+    }
+
+    // The program itself and the programs that started it.
+    DWORD cur = pid;
+    std::vector<DWORD> seen;
+    for (int depth = 0; depth < 16 && cur > 4; depth++) {
+        if (std::find(seen.begin(), seen.end(), cur) != seen.end()) break;
+        seen.push_back(cur);
+        proc_entry* e = proc_lookup(cur);
+        if (!e) break;
+        for (auto& r : rules)
+            if (e->name == r.name) return true;
+        cur = e->parent;
+    }
+
+    // Programs in the folder (or a subfolder) of a program on the list.
+    const std::wstring& path = process_path(pid);
+    if (!path.empty())
+        for (auto& r : rules)
+            if (!r.dir.empty() && path.compare(0, r.dir.size(), r.dir) == 0) return true;
+    return false;
 }
 
 static bool is_not_game(const std::wstring& name)
@@ -372,6 +531,32 @@ static target_t pick_target_impl(HWND own_overlay);
 
 // While our tray menu / settings window or the taskbar is in front, keep
 // showing the game that was active before (otherwise FPS would drop to 0).
+// The window Lossless Scaling shows a scaled game in: a visible, topmost
+// window of LosslessScaling.exe that covers the game's monitor.
+struct ls_find { RECT mon; HWND found; };
+static BOOL CALLBACK ls_enum(HWND w, LPARAM lp)
+{
+    ls_find* f = (ls_find*)lp;
+    if (!IsWindowVisible(w) || !(GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOPMOST)) return TRUE;
+    RECT r;
+    if (!GetWindowRect(w, &r)) return TRUE;
+    if (r.left > f->mon.left || r.top > f->mon.top || r.right < f->mon.right || r.bottom < f->mon.bottom) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (process_name(pid) != L"losslessscaling.exe") return TRUE;
+    f->found = w;
+    return FALSE;
+}
+
+static HWND find_ls_window(const RECT& game)
+{
+    MONITORINFO mi = { sizeof(mi) };
+    if (!GetMonitorInfoW(MonitorFromRect(&game, MONITOR_DEFAULTTONEAREST), &mi)) return nullptr;
+    ls_find f = { mi.rcMonitor, nullptr };
+    EnumWindows(ls_enum, (LPARAM)&f);
+    return f.found;
+}
+
 static target_t pick_target(HWND own_overlay)
 {
     static target_t last;
@@ -415,6 +600,22 @@ static target_t pick_target_impl(HWND own_overlay)
     ULONGLONG now = GetTickCount64();
     bool sticky = fg_pid && fg_pid == sticky_pid && now - sticky_seen < 15000;
 
+    // Program on the bypass list in front: no overlay at all, not even with
+    // "Show always".
+    if (fg && fg_pid && fg_pid != GetCurrentProcessId()) {
+        bool bypass = is_bypassed(fg_pid);
+        static DWORD logged_pid = 0;
+        static bool logged_bypass = false;
+        if (fg_pid != logged_pid || bypass != logged_bypass) {
+            logged_pid = fg_pid;
+            logged_bypass = bypass;
+            const std::wstring& path = process_path(fg_pid);
+            log_line(L"foreground %ls (pid %lu)%ls", path.empty() ? process_name(fg_pid).c_str() : path.c_str(),
+                     (unsigned long)fg_pid, bypass ? L": bypassed" : L"");
+        }
+        if (bypass) return t;
+    }
+
     bool is_game = false;
     RECT game_rect = mon;
     if (fg && fg != own_overlay && fg_pid != GetCurrentProcessId() && IsWindowVisible(fg) && !IsIconic(fg)) {
@@ -435,7 +636,12 @@ static target_t pick_target_impl(HWND own_overlay)
                 int w = cr.right - cr.left, h = cr.bottom - cr.top;
                 if (w >= 640 && h >= 400) {
                     is_game = true;
-                    game_rect = { tl.x, tl.y, tl.x + w, tl.y + h };
+                    RECT client = { tl.x, tl.y, tl.x + w, tl.y + h };
+                    // Maximized windows reach past the screen edges by their
+                    // (invisible) border; with a custom title bar that part is
+                    // client area too. Keep the overlay on the visible screen,
+                    // otherwise its top rows are cut off.
+                    if (!IntersectRect(&game_rect, &client, &mon)) game_rect = client;
                 }
             }
         }
@@ -463,6 +669,35 @@ static LRESULT CALLBACK overlay_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_NCHITTEST) return HTTRANSPARENT;
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     return DefWindowProcW(w, msg, wp, lp);
+}
+
+// The adapter that drives the primary monitor (logged once).
+static IDXGIAdapter1* display_adapter()
+{
+    IDXGIFactory1* f = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f)) || !f) return nullptr;
+    HMONITOR primary = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    IDXGIAdapter1* found = nullptr;
+    IDXGIAdapter1* a = nullptr;
+    for (UINT i = 0; !found && f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+        IDXGIOutput* o = nullptr;
+        for (UINT j = 0; !found && a->EnumOutputs(j, &o) != DXGI_ERROR_NOT_FOUND; j++) {
+            DXGI_OUTPUT_DESC od;
+            if (SUCCEEDED(o->GetDesc(&od)) && od.Monitor == primary) {
+                found = a;
+                found->AddRef();
+            }
+            o->Release();
+        }
+        a->Release();
+    }
+    f->Release();
+    DXGI_ADAPTER_DESC1 d;
+    if (found && SUCCEEDED(found->GetDesc1(&d)))
+        log_line(L"overlay GPU: %ls", d.Description);
+    else
+        log_line(L"overlay GPU: Windows default");
+    return found;
 }
 
 struct overlay_gfx {
@@ -499,8 +734,20 @@ struct overlay_gfx {
 
         UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         D3D_FEATURE_LEVEL lvl;
-        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
-                                       D3D11_SDK_VERSION, &dev, &lvl, &ctx);
+        // Draw on the GPU the screen is connected to. On laptops with two
+        // GPUs Windows may otherwise pick the gaming GPU, which is fully
+        // busy with the game and Lossless Scaling: the overlay then waited
+        // up to seconds for its turn, and every frame had to be copied over
+        // to the other GPU as well.
+        HRESULT hr = E_FAIL;
+        if (IDXGIAdapter1* disp = display_adapter()) {
+            hr = D3D11CreateDevice(disp, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0,
+                                   D3D11_SDK_VERSION, &dev, &lvl, &ctx);
+            disp->Release();
+        }
+        if (FAILED(hr))
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
+                                   D3D11_SDK_VERSION, &dev, &lvl, &ctx);
         if (FAILED(hr))
             hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0,
                                    D3D11_SDK_VERSION, &dev, &lvl, &ctx);
@@ -517,13 +764,17 @@ struct overlay_gfx {
         sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         sd.SampleDesc.Count = 1;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sd.BufferCount = 2;
+        sd.BufferCount = 3;
         sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
         hr = fac->CreateSwapChainForComposition(dev, &sd, nullptr, &sc);
         fac->Release(); ad->Release();
         if (FAILED(hr)) { log_line(L"CreateSwapChainForComposition failed 0x%08lx", (unsigned long)hr); xdev->Release(); return false; }
 
+        // The overlay draws very little, but when a game and Lossless Scaling
+        // keep the GPU busy, that little waited seconds for its turn. We run
+        // elevated, so Windows allows a higher GPU priority.
+        xdev->SetGPUThreadPriority(7);
         hr = DCompositionCreateDevice(xdev, __uuidof(IDCompositionDevice), (void**)&dcomp);
         xdev->Release();
         if (FAILED(hr)) { log_line(L"DCompositionCreateDevice failed 0x%08lx", (unsigned long)hr); return false; }
@@ -538,10 +789,13 @@ struct overlay_gfx {
 
     void resize(int width, int height)
     {
-        if (width == w && height == h) return;
-        w = width; h = height;
+        if (width == w && height == h && rtv) return;
         if (rtv) { rtv->Release(); rtv = nullptr; }
-        sc->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ctx->Flush();
+        // On failure keep w/h unchanged so the next frame tries again.
+        if (FAILED(sc->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) return;
+        w = width; h = height;
         create_rtv();
     }
 
@@ -609,6 +863,8 @@ static void overlay_main()
     sw_stats.font_params_hash = params.font_params_hash;
 
     bool visible = false;
+    HWND ls_wnd = nullptr;   // Lossless Scaling's window while it scales the game
+    int ow = 0, oh = 0;   // overlay window size: only the HUD's area, not the whole game
     RECT cur = {};
     target_t tgt;
     ULONGLONG last_pick = 0, last_topmost = 0, last_frame = 0, last_hw = 0, last_tick = GetTickCount64();
@@ -618,6 +874,16 @@ static void overlay_main()
     QueryPerformanceFrequency(&qf);
     QueryPerformanceCounter(&q0);
 
+    // Draw at the monitor's refresh rate on our own clock. Waiting for the
+    // display (Present with sync) made the overlay stutter over games that
+    // Lossless Scaling shows with VRR: the display then only refreshes when
+    // the scaled game presents, at an uneven rate.
+    HANDLE frame_timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+                                                TIMER_ALL_ACCESS);
+    if (!frame_timer) frame_timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    LARGE_INTEGER next_frame;
+    QueryPerformanceCounter(&next_frame);
+
     ULONGLONG caps_start = GetTickCount64(), caps_last = 0;
     while (!g_quit.load()) {
         // Sensors become known shortly after start (first samples): re-check
@@ -626,6 +892,12 @@ static void overlay_main()
             ULONGLONG t = GetTickCount64();
             if (t - caps_last >= (t - caps_start < 60000 ? 3000u : 10000u)) {
                 caps_last = t;
+                static unsigned long lost_logged = 0;
+                unsigned long lost = lt_etw::events_lost();
+                if (lost > lost_logged) {
+                    log_line(L"ETW: %lu events lost", lost);
+                    lost_logged = lost;
+                }
                 if (update_hide_lines()) {
                     write_mangohud_config();
                     log_line(L"sensor fields updated");
@@ -643,6 +915,19 @@ static void overlay_main()
         if (now - last_pick >= 250) {
             last_pick = now;
             tgt = pick_target(gfx.hwnd);
+            // While Lossless Scaling scales the game, hide the overlay from
+            // screen capture (like Lossless Scaling does with its own window).
+            // Otherwise its "DXGI" capture would take every overlay update as
+            // a new game frame: wrong base frame rate and uneven pacing.
+            // Only then, so screenshots and recordings still show it.
+            HWND ls = (tgt.show && !tgt.desktop) ? find_ls_window(tgt.rect) : nullptr;
+            if (ls != ls_wnd) {
+                ls_wnd = ls;
+                BOOL ok = SetWindowDisplayAffinity(gfx.hwnd, ls ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
+                log_line(L"Lossless Scaling %ls (capture exclusion %ls)", ls ? L"scaling" : L"not scaling",
+                         ok ? L"ok" : L"failed");
+                last_topmost = 0;
+            }
         }
 
         bool want = tgt.show && g_level.load() > 0;
@@ -657,8 +942,10 @@ static void overlay_main()
         if (w < 1 || h < 1) { Sleep(100); continue; }
         if (memcmp(&cur, &tgt.rect, sizeof(RECT)) != 0 || !visible) {
             cur = tgt.rect;
-            gfx.resize(w, h);
-            SetWindowPos(gfx.hwnd, HWND_TOPMOST, cur.left, cur.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if (ow < 1 || oh < 1) { ow = w; oh = h; }
+            ow = std::min(ow, w); oh = std::min(oh, h);
+            gfx.resize(ow, oh);
+            SetWindowPos(gfx.hwnd, HWND_TOPMOST, cur.left, cur.top, ow, oh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             visible = true;
             last_topmost = now;
         } else if (now - last_topmost > 1000) {
@@ -699,7 +986,9 @@ static void overlay_main()
                     sw_stats.fps = 0;
                     fps = 0;
                 }
-                if (now - last_hw >= 500) {
+                // Only while no frames arrive: otherwise MangoHud's own
+                // updater thread does this, and both at once corrupted memory.
+                if (now - last_frame > 1000 && now - last_hw >= 500) {
                     last_hw = now;
                     update_hw_info(params, vendor);
                     // MangoHud refreshes these only while frames arrive.
@@ -736,14 +1025,75 @@ static void overlay_main()
             ImGui::Render();
         }
 
+        // Shrink the overlay window to the area the HUD actually covers. A
+        // transparent window over the whole screen made Windows blend the full
+        // screen for every frame, which stalled the overlay for seconds over
+        // games scaled by Lossless Scaling.
+        {
+            ImDrawData* dd = ImGui::GetDrawData();
+            float mx = 0, my = 0;
+            for (int i = 0; dd && i < dd->CmdListsCount; i++)
+                for (const ImDrawVert& v : dd->CmdLists[i]->VtxBuffer) {
+                    if (v.pos.x > mx) mx = v.pos.x;
+                    if (v.pos.y > my) my = v.pos.y;
+                }
+            if (mx > 0 && my > 0) {
+                int nw = std::min(w, ((int)mx + 16 + 63) / 64 * 64);
+                int nh = std::min(h, ((int)my + 16 + 63) / 64 * 64);
+                if (nw != ow || nh != oh) {
+                    ow = nw; oh = nh;
+                    gfx.resize(ow, oh);
+                    SetWindowPos(gfx.hwnd, nullptr, cur.left, cur.top, ow, oh, SWP_NOACTIVATE | SWP_NOZORDER);
+                }
+            }
+        }
+
+        if (!gfx.rtv) gfx.resize(ow, oh);
+        if (!gfx.rtv) { Sleep(50); continue; }
         const float clear[4] = { 0, 0, 0, 0 };
         gfx.ctx->OMSetRenderTargets(1, &gfx.rtv, nullptr);
         gfx.ctx->ClearRenderTargetView(gfx.rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        gfx.sc->Present(1, 0);   // paced by the display
+        // Never block on the display; if it has not taken the last frames
+        // yet, skip this one.
+        gfx.sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+
+        {
+            DEVMODEW dm = { };
+            dm.dmSize = sizeof(dm);
+            static DWORD hz = 0;
+            static ULONGLONG hz_checked = 0;
+            if (!hz || now - hz_checked > 5000) {
+                hz_checked = now;
+                MONITORINFOEXW mi = { };
+                mi.cbSize = sizeof(mi);
+                hz = 60;
+                if (GetMonitorInfoW(MonitorFromWindow(gfx.hwnd, MONITOR_DEFAULTTOPRIMARY), &mi) &&
+                    EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
+                    hz = dm.dmDisplayFrequency;
+                if (hz > 360) hz = 360;
+            }
+            LARGE_INTEGER t;
+            QueryPerformanceCounter(&t);
+            // While Lossless Scaling scales, Windows' compositor is the bottleneck:
+            // fewer overlay frames leave it more room and cause fewer stalls.
+            DWORD rate = ls_wnd ? std::min<DWORD>(hz, 30) : hz;
+            next_frame.QuadPart += qf.QuadPart / rate;
+            if (next_frame.QuadPart < t.QuadPart) next_frame = t;   // fell behind: don't catch up
+            LONGLONG wait_100ns = (next_frame.QuadPart - t.QuadPart) * 10000000 / qf.QuadPart;
+            if (wait_100ns > 0) {
+                LARGE_INTEGER due;
+                due.QuadPart = -wait_100ns;
+                if (frame_timer && SetWaitableTimer(frame_timer, &due, 0, nullptr, nullptr, FALSE))
+                    WaitForSingleObject(frame_timer, 100);
+                else
+                    Sleep((DWORD)(wait_100ns / 10000));
+            }
+        }
         (void)last_tick;
     }
 
+    if (frame_timer) CloseHandle(frame_timer);
     ImGui_ImplDX11_Shutdown();
     ImPlot::DestroyContext();
     ImGui::DestroyContext();
@@ -757,28 +1107,123 @@ static void overlay_main()
 // Crash safety: log where it crashed, and don't start at the same level again
 // ===========================================================================
 static wchar_t g_crash_log_path[MAX_PATH * 2];
+static wchar_t g_crash_dump_path[MAX_PATH * 2];
+static DWORD g_main_tid = 0;
 
-static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
+// MiniDumpWriteDump from dbghelp.dll, loaded at start (not while crashing).
+typedef BOOL (WINAPI *MiniDumpWriteDump_t)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
+                                           PMINIDUMP_EXCEPTION_INFORMATION,
+                                           PMINIDUMP_USER_STREAM_INFORMATION,
+                                           PMINIDUMP_CALLBACK_INFORMATION);
+static MiniDumpWriteDump_t g_write_dump = nullptr;
+
+// A stack overflow leaves the crashed thread almost no stack, not even
+// enough to write the log. Reserve some for the crash handler on every
+// thread of ours, and do the real work on a fresh thread (crash_report).
+void lt_reserve_crash_stack()
 {
-    void* addr = ep->ExceptionRecord->ExceptionAddress;
+    ULONG sz = 64 * 1024;
+    SetThreadStackGuarantee(&sz);
+}
+
+struct crash_info {
+    EXCEPTION_POINTERS* ep;
+    DWORD tid;
+};
+
+static void crash_write(HANDLE f, const char* fmt, ...)
+{
+    char line[1024];
+    va_list ap; va_start(ap, fmt);
+    int n = _vsnprintf(line, sizeof(line) - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) n = (int)strlen(line);
+    DWORD w;
+    WriteFile(f, line, (DWORD)n, &w, nullptr);
+}
+
+static void crash_write_addr(HANDLE f, const char* prefix, DWORD64 addr)
+{
     HMODULE mod = nullptr;
     wchar_t modname[MAX_PATH] = L"?";
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)addr, &mod);
+                       (LPCWSTR)(ULONG_PTR)addr, &mod);
     if (mod) GetModuleFileNameW(mod, modname, MAX_PATH);
-    // No locks or heap work here: write directly.
+    const wchar_t* base = wcsrchr(modname, L'\\');
+    crash_write(f, "%s%ls+0x%llX\r\n", prefix, base ? base + 1 : modname,
+                (unsigned long long)(addr - (DWORD64)(ULONG_PTR)mod));
+}
+
+// Runs on its own thread with a fresh stack while the crashed thread waits.
+static DWORD WINAPI crash_report(LPVOID param)
+{
+    crash_info* ci = (crash_info*)param;
+    EXCEPTION_RECORD* er = ci->ep->ExceptionRecord;
+    const char* thread = ci->tid == g_main_tid ? "main" : ci->tid == g_overlay_tid ? "overlay" : "other";
+
     HANDLE f = CreateFileW(g_crash_log_path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
     if (f != INVALID_HANDLE_VALUE) {
-        char line[1024];
-        int n = _snprintf(line, sizeof(line), "CRASH code 0x%08lX at %ls+0x%llX (level %d)\r\n",
-                          (unsigned long)ep->ExceptionRecord->ExceptionCode, modname,
-                          (unsigned long long)((char*)addr - (char*)mod), g_level.load());
-        DWORD w;
-        if (n > 0) WriteFile(f, line, (DWORD)n, &w, nullptr);
+        HMODULE mod = nullptr;
+        wchar_t modname[MAX_PATH] = L"?";
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)er->ExceptionAddress, &mod);
+        if (mod) GetModuleFileNameW(mod, modname, MAX_PATH);
+        SYSTEMTIME st; GetLocalTime(&st);
+        crash_write(f, "%04d-%02d-%02d %02d:%02d:%02d CRASH code 0x%08lX at %ls+0x%llX (level %d, %s thread %lu)\r\n",
+                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                    (unsigned long)er->ExceptionCode, modname,
+                    (unsigned long long)((char*)er->ExceptionAddress - (char*)mod),
+                    g_level.load(), thread, (unsigned long)ci->tid);
+#if defined(__x86_64__) || defined(_M_X64)
+        // Call stack of the crashed thread. A stack overflow shows the
+        // functions that keep calling each other.
+        CONTEXT ctx = *ci->ep->ContextRecord;
+        for (int i = 0; i < 64 && ctx.Rip; i++) {
+            char prefix[16];
+            _snprintf(prefix, sizeof(prefix), "  #%02d ", i);
+            crash_write_addr(f, prefix, ctx.Rip);
+            DWORD64 image = 0;
+            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image, nullptr);
+            if (fn) {
+                PVOID handler_data = nullptr;
+                DWORD64 frame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, fn, &ctx, &handler_data, &frame, nullptr);
+            } else {
+                // Leaf function: the return address is on top of the stack.
+                ctx.Rip = *(DWORD64*)ctx.Rsp;
+                ctx.Rsp += 8;
+            }
+        }
+#endif
         CloseHandle(f);
     }
+
+    if (g_write_dump) {
+        HANDLE d = CreateFileW(g_crash_dump_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (d != INVALID_HANDLE_VALUE) {
+            MINIDUMP_EXCEPTION_INFORMATION mei = { ci->tid, ci->ep, FALSE };
+            g_write_dump(GetCurrentProcess(), GetCurrentProcessId(), d,
+                         (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules),
+                         &mei, nullptr, nullptr);
+            CloseHandle(d);
+        }
+    }
+
     DWORD lvl = (DWORD)g_level.load();
     RegSetKeyValueW(HKEY_CURRENT_USER, REG_KEY, L"CrashedAtLevel", REG_DWORD, &lvl, sizeof(lvl));
+    return 0;
+}
+
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
+{
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1)) return EXCEPTION_CONTINUE_SEARCH;
+    crash_info ci = { ep, GetCurrentThreadId() };
+    HANDLE t = CreateThread(nullptr, 256 * 1024, crash_report, &ci, 0, nullptr);
+    if (t) {
+        WaitForSingleObject(t, 15000);
+        CloseHandle(t);
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -880,6 +1325,7 @@ static void show_menu()
     CheckMenuRadioItem(m, IDM_MODE_GAMES, IDM_MODE_ALWAYS, IDM_MODE_GAMES + g_mode.load(), MF_BYCOMMAND);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
+    AppendMenuW(m, MF_STRING, IDM_BYPASS, L"Bypass…");
     AppendMenuW(m, MF_STRING, IDM_OPEN, L"Open…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit");
@@ -937,6 +1383,7 @@ static void ui_create_controls(HWND w)
     y += S(12);
     ctl(L"BUTTON", L"Start with Windows", WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, x, y, cw, rh, IDC_AUTOSTART, g_font);
     y += rh + S(16);
+    ctl(L"BUTTON", L"Bypass…", WS_TABSTOP | BS_PUSHBUTTON, x, y, S(100), S(30), IDC_BYPASS, g_font);
     ctl(L"BUTTON", L"Exit", WS_TABSTOP | BS_PUSHBUTTON, x + cw - S(100), y, S(100), S(30), IDC_EXIT, g_font);
     y += S(30) + S(16);
 
@@ -946,6 +1393,7 @@ static void ui_create_controls(HWND w)
 }
 
 static void do_exit();
+static void open_bypass();
 
 static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -970,6 +1418,7 @@ static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         if (id >= IDC_RADIO0 && id <= IDC_RADIO4 && HIWORD(wp) == BN_CLICKED) apply_level(id - IDC_RADIO0);
         else if ((id == IDC_MODE_GAMES || id == IDC_MODE_ALWAYS) && HIWORD(wp) == BN_CLICKED) apply_mode(id - IDC_MODE_GAMES);
         else if (id == IDC_AUTOSTART) { set_autostart(SendDlgItemMessageW(w, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED); ui_sync(); }
+        else if (id == IDC_BYPASS) open_bypass();
         else if (id == IDC_EXIT) do_exit();
         else if (id == IDCANCEL) DestroyWindow(w);
         return 0;
@@ -1004,6 +1453,193 @@ static void open_ui()
     SetForegroundWindow(g_ui);
 }
 
+// ---------------------------------------------------------------------------
+// Bypass window: list of programs without overlay, "Add…" and "Delete".
+// ---------------------------------------------------------------------------
+static void bp_fill(HWND w, const std::wstring& select = std::wstring())
+{
+    HWND lb = GetDlgItem(w, IDC_BP_LIST);
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+    std::vector<std::wstring> list;
+    {
+        std::lock_guard<std::mutex> lk(g_bypass_mtx);
+        list = g_bypass;
+    }
+    for (auto& n : list) {
+        LRESULT i = SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)n.c_str());
+        if (!select.empty() && _wcsicmp(n.c_str(), select.c_str()) == 0)
+            SendMessageW(lb, LB_SETCURSEL, (WPARAM)i, 0);
+    }
+    EnableWindow(GetDlgItem(w, IDC_BP_DELETE), SendMessageW(lb, LB_GETCURSEL, 0, 0) != LB_ERR);
+}
+
+static void bp_add(HWND w)
+{
+    std::vector<wchar_t> buf(32768, 0);
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = w;
+    ofn.lpstrFilter = L"Programs (*.exe)\0*.exe\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = (DWORD)buf.size();
+    ofn.lpstrTitle = L"Add a program to the bypass list";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_EXPLORER |
+                OFN_ALLOWMULTISELECT | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    // One file: buf = full path. Several: buf = folder \0 name \0 name \0 \0.
+    std::vector<std::wstring> names;   // full paths
+    const wchar_t* first = buf.data();
+    const wchar_t* next = first + wcslen(first) + 1;
+    if (!*next) {
+        names.push_back(first);
+    } else {
+        std::wstring dir = first;
+        if (!dir.empty() && dir.back() != L'\\') dir += L'\\';
+        for (; *next; next += wcslen(next) + 1) names.push_back(dir + next);
+    }
+
+    std::wstring last;
+    {
+        std::lock_guard<std::mutex> lk(g_bypass_mtx);
+        for (auto& n : names) {
+            if (n.empty()) continue;
+            last = n;
+            bool dup = false;
+            for (auto& e : g_bypass)
+                if (_wcsicmp(e.c_str(), n.c_str()) == 0) { dup = true; break; }
+            if (!dup) g_bypass.push_back(n);
+        }
+        std::sort(g_bypass.begin(), g_bypass.end(), [](const std::wstring& a, const std::wstring& b) {
+            return _wcsicmp(a.c_str(), b.c_str()) < 0;
+        });
+    }
+    save_bypass();
+    for (auto& n : names) log_line(L"bypass add %ls", n.c_str());
+    bp_fill(w, last);
+}
+
+static void bp_delete(HWND w)
+{
+    HWND lb = GetDlgItem(w, IDC_BP_LIST);
+    LRESULT i = SendMessageW(lb, LB_GETCURSEL, 0, 0);
+    if (i == LB_ERR) return;
+    LRESULT len = SendMessageW(lb, LB_GETTEXTLEN, (WPARAM)i, 0);
+    if (len == LB_ERR) return;
+    std::wstring name((size_t)len + 1, 0);
+    SendMessageW(lb, LB_GETTEXT, (WPARAM)i, (LPARAM)&name[0]);
+    name.resize(wcslen(name.c_str()));
+    {
+        std::lock_guard<std::mutex> lk(g_bypass_mtx);
+        g_bypass.erase(std::remove_if(g_bypass.begin(), g_bypass.end(), [&](const std::wstring& e) {
+            return _wcsicmp(e.c_str(), name.c_str()) == 0;
+        }), g_bypass.end());
+    }
+    save_bypass();
+    log_line(L"bypass delete %ls", name.c_str());
+    bp_fill(w);
+    // Keep a row selected so several entries can be deleted in a row.
+    LRESULT n = SendMessageW(lb, LB_GETCOUNT, 0, 0);
+    if (n > 0) {
+        SendMessageW(lb, LB_SETCURSEL, (WPARAM)std::min<LRESULT>(i, n - 1), 0);
+        EnableWindow(GetDlgItem(w, IDC_BP_DELETE), TRUE);
+    }
+}
+
+static void bp_create_controls(HWND w)
+{
+    int dpi = (int)window_dpi(w);
+    if (g_bp_font) DeleteObject(g_bp_font);
+    NONCLIENTMETRICSW ncm = { sizeof(ncm) };
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+    ncm.lfMessageFont.lfHeight = -MulDiv(10, dpi, 72);
+    g_bp_font = CreateFontIndirectW(&ncm.lfMessageFont);
+
+    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
+    int x = S(16), y = S(14), cw = S(460), bw = S(90), bh = S(30), lh = S(240);
+    auto ctl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, DWORD exstyle,
+                   int cx, int cy, int cww, int chh, int id) {
+        HWND c = CreateWindowExW(exstyle, cls, text, WS_CHILD | WS_VISIBLE | style, cx, cy, cww, chh, w,
+                                 (HMENU)(INT_PTR)id, g_inst, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)g_bp_font, TRUE);
+    };
+
+    ctl(L"STATIC", L"The overlay is never shown for these programs, for programs they start, "
+                   L"and for programs in their folder:", 0, 0, x, y, cw, S(40), IDC_BP_TEXT);
+    y += S(46);
+    ctl(L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_WANTKEYBOARDINPUT, WS_EX_CLIENTEDGE,
+        x, y, cw, lh, IDC_BP_LIST);
+    y += lh + S(12);
+    ctl(L"BUTTON", L"Add…", WS_TABSTOP | BS_PUSHBUTTON, 0, x, y, bw, bh, IDC_BP_ADD);
+    ctl(L"BUTTON", L"Delete", WS_TABSTOP | BS_PUSHBUTTON, 0, x + bw + S(8), y, bw, bh, IDC_BP_DELETE);
+    ctl(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, 0, x + cw - bw, y, bw, bh, IDC_BP_CLOSE);
+    y += bh + S(14);
+
+    RECT rc = { 0, 0, x * 2 + cw, y };
+    AdjustWindowRectEx(&rc, GetWindowLongW(w, GWL_STYLE), FALSE, GetWindowLongW(w, GWL_EXSTYLE));
+    SetWindowPos(w, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
+    bp_fill(w);
+}
+
+static LRESULT CALLBACK bp_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE:
+        bp_create_controls(w);
+        return 0;
+    case WM_DPICHANGED: {
+        for (HWND c = GetWindow(w, GW_CHILD); c; ) { HWND n = GetWindow(c, GW_HWNDNEXT); DestroyWindow(c); c = n; }
+        RECT* r = (RECT*)lp;
+        SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
+        bp_create_controls(w);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+        SetBkMode((HDC)wp, TRANSPARENT);
+        return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+    case WM_VKEYTOITEM:
+        // Del key in the list deletes the selected program.
+        if (LOWORD(wp) == VK_DELETE) { bp_delete(w); return -2; }
+        return -1;
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == IDC_BP_LIST && HIWORD(wp) == LBN_SELCHANGE)
+            EnableWindow(GetDlgItem(w, IDC_BP_DELETE),
+                         SendDlgItemMessageW(w, IDC_BP_LIST, LB_GETCURSEL, 0, 0) != LB_ERR);
+        else if (id == IDC_BP_ADD) bp_add(w);
+        else if (id == IDC_BP_DELETE) bp_delete(w);
+        else if (id == IDC_BP_CLOSE || id == IDCANCEL) DestroyWindow(w);
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(w);
+        return 0;
+    case WM_DESTROY:
+        g_bp = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+static void open_bypass()
+{
+    if (g_bp) {
+        ShowWindow(g_bp, SW_SHOWNORMAL);
+        SetForegroundWindow(g_bp);
+        return;
+    }
+    g_bp = CreateWindowExW(0, BP_CLASS, L"Bypass – " APP_NAME, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                           CW_USEDEFAULT, CW_USEDEFAULT, 400, 400, nullptr, nullptr, g_inst, nullptr);
+    if (!g_bp) return;
+    RECT wr, wa;
+    GetWindowRect(g_bp, &wr);
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    SetWindowPos(g_bp, nullptr, wa.left + ((wa.right - wa.left) - (wr.right - wr.left)) / 2,
+                 wa.top + ((wa.bottom - wa.top) - (wr.bottom - wr.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    ShowWindow(g_bp, SW_SHOWNORMAL);
+    SetForegroundWindow(g_bp);
+}
+
 static void do_exit()
 {
     log_line(L"exit");
@@ -1011,6 +1647,7 @@ static void do_exit()
     if (g_overlay_tid) PostThreadMessageW(g_overlay_tid, WM_QUIT, 0, 0);
     if (g_overlay_thread.joinable()) g_overlay_thread.join();
     tray_remove();
+    if (g_bp) DestroyWindow(g_bp);
     if (g_ui) DestroyWindow(g_ui);
     DestroyWindow(g_msgwnd);
 }
@@ -1040,6 +1677,7 @@ static LRESULT CALLBACK main_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if (id == IDM_MODE_GAMES || id == IDM_MODE_ALWAYS) apply_mode(id - IDM_MODE_GAMES);
         else if (id == IDM_AUTOSTART) { set_autostart(!autostart_enabled()); ui_sync(); }
         else if (id == IDM_OPEN) open_ui();
+        else if (id == IDM_BYPASS) open_bypass();
         else if (id == IDM_EXIT) do_exit();
         return 0;
     }
@@ -1106,6 +1744,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     CreateDirectoryW(g_cfg_dir.c_str(), nullptr);
     g_level = (int)std::min<DWORD>(reg_dword(L"Level", 2), 4);
     wcsncpy_s(g_crash_log_path, (g_cfg_dir + L"\\app.log").c_str(), _TRUNCATE);
+    wcsncpy_s(g_crash_dump_path, (g_cfg_dir + L"\\crash.dmp").c_str(), _TRUNCATE);
+    if (HMODULE dbg = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+        g_write_dump = (MiniDumpWriteDump_t)(void*)GetProcAddress(dbg, "MiniDumpWriteDump");
+    g_main_tid = GetCurrentThreadId();
+    lt_reserve_crash_stack();
     SetUnhandledExceptionFilter(crash_filter);
     // If the last run crashed at this level, start at a safe level instead so
     // the app stays usable.
@@ -1124,8 +1767,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
         }
     }
     g_mode = reg_dword(L"Mode", MODE_GAMES) == MODE_ALWAYS ? MODE_ALWAYS : MODE_GAMES;
+    load_bypass();
     write_mangohud_config();
-    log_line(L"start (level %d, mode %d)", g_level.load(), g_mode.load());
+    log_line(L"start (level %d, mode %d, %d bypassed)", g_level.load(), g_mode.load(), (int)g_bypass.size());
     lt_log_hook = nvml_log_hook;
 
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
@@ -1151,6 +1795,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     uc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
     RegisterClassExW(&uc);
 
+    WNDCLASSEXW bc = { sizeof(bc) };
+    bc.lpfnWndProc = bp_proc;
+    bc.hInstance = inst;
+    bc.lpszClassName = BP_CLASS;
+    bc.hIcon = big;
+    bc.hIconSm = small;
+    bc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    bc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+    RegisterClassExW(&bc);
+
     WNDCLASSEXW oc = { sizeof(oc) };
     oc.lpfnWndProc = overlay_proc;
     oc.hInstance = inst;
@@ -1175,6 +1829,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
 
     g_overlay_thread = std::thread([] {
         g_overlay_tid = GetCurrentThreadId();
+        lt_reserve_crash_stack();
         overlay_main();
     });
 
@@ -1183,6 +1838,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
         if (g_ui && IsDialogMessageW(g_ui, &m)) continue;
+        if (g_bp && IsDialogMessageW(g_bp, &m)) continue;
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
