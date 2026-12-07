@@ -718,10 +718,13 @@ struct overlay_gfx {
 
     void resize(int width, int height)
     {
-        if (width == w && height == h) return;
-        w = width; h = height;
+        if (width == w && height == h && rtv) return;
         if (rtv) { rtv->Release(); rtv = nullptr; }
-        sc->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ctx->Flush();
+        // On failure keep w/h unchanged so the next frame tries again.
+        if (FAILED(sc->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) return;
+        w = width; h = height;
         create_rtv();
     }
 
@@ -916,6 +919,8 @@ static void overlay_main()
             ImGui::Render();
         }
 
+        if (!gfx.rtv) gfx.resize(w, h);
+        if (!gfx.rtv) { Sleep(50); continue; }
         const float clear[4] = { 0, 0, 0, 0 };
         gfx.ctx->OMSetRenderTargets(1, &gfx.rtv, nullptr);
         gfx.ctx->ClearRenderTargetView(gfx.rtv, clear);
