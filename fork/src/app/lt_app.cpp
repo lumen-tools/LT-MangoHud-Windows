@@ -811,8 +811,20 @@ static void overlay_main()
     LARGE_INTEGER next_frame;
     QueryPerformanceCounter(&next_frame);
 
+    // Diagnostics: once per second while a game is shown, log what the
+    // overlay loop did (to find out why it stalls over scaled games).
+    struct {
+        ULONGLONG start = 0, last_frames = 0;
+        unsigned loops = 0, frames = 0, max_gap = 0, max_loop = 0;
+        unsigned ok = 0, busy = 0, err = 0;
+        unsigned long last_err = 0;
+    } dg;
+    LARGE_INTEGER loop_t0;
+    QueryPerformanceCounter(&loop_t0);
+
     ULONGLONG caps_start = GetTickCount64(), caps_last = 0;
     while (!g_quit.load()) {
+        QueryPerformanceCounter(&loop_t0);
         // Sensors become known shortly after start (first samples): re-check
         // for the first minute and hide values this PC does not report.
         {
@@ -889,6 +901,13 @@ static void overlay_main()
                 last_desktop_draw = now;
             else
                 frames = lt_etw::drain(tgt.pid);
+            if (!tgt.desktop) {
+                if (!frames.empty()) {
+                    if (dg.last_frames && now - dg.last_frames > dg.max_gap) dg.max_gap = (unsigned)(now - dg.last_frames);
+                    dg.last_frames = now;
+                    dg.frames += (unsigned)frames.size();
+                }
+            }
             for (uint64_t ft : frames)
                 update_hud_info_with_frametime(sw_stats, params, vendor, ft);
             if (!frames.empty()) {
@@ -945,7 +964,33 @@ static void overlay_main()
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         // Never block on the display; if it has not taken the last frames
         // yet, skip this one.
-        gfx.sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        HRESULT phr = gfx.sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        if (!tgt.desktop) {
+            if (SUCCEEDED(phr) && phr != DXGI_STATUS_OCCLUDED) dg.ok++;
+            else if (phr == DXGI_ERROR_WAS_STILL_DRAWING) dg.busy++;
+            else { dg.err++; dg.last_err = (unsigned long)phr; }
+            dg.loops++;
+            LARGE_INTEGER lt;
+            QueryPerformanceCounter(&lt);
+            unsigned loop_ms = (unsigned)((lt.QuadPart - loop_t0.QuadPart) * 1000 / qf.QuadPart);
+            if (loop_ms > dg.max_loop) dg.max_loop = loop_ms;
+            if (!dg.start) dg.start = now;
+            if (now - dg.start >= 1000) {
+                RECT fr = {};
+                HWND fg = GetForegroundWindow();
+                if (fg) GetWindowRect(fg, &fr);
+                log_line(L"diag pid %lu rect %ldx%ld fg %ldx%ld etw %d/s: loops %u frames %u maxgap %ums "
+                         L"maxloop %ums present ok %u busy %u err %u (0x%08lx) lost %lu",
+                         (unsigned long)tgt.pid, cur.right - cur.left, cur.bottom - cur.top,
+                         fr.right - fr.left, fr.bottom - fr.top, lt_etw::presents_last_second(tgt.pid),
+                         dg.loops, dg.frames, dg.max_gap, dg.max_loop, dg.ok, dg.busy, dg.err,
+                         dg.last_err, lt_etw::events_lost());
+                ULONGLONG lf = dg.last_frames;
+                dg = {};
+                dg.last_frames = lf;
+                dg.start = now;
+            }
+        }
 
         {
             DEVMODEW dm = { };
