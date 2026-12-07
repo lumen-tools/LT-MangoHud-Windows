@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <vector>
 
+// lt_app.cpp: keep stack for the crash handler on the calling thread.
+void lt_reserve_crash_stack();
+
 namespace lt_etw {
 
 enum class start_result { ok, access_denied, failed };

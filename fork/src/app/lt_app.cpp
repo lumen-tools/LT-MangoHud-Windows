@@ -13,6 +13,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <dbghelp.h>
 #include <tlhelp32.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
@@ -936,28 +937,123 @@ static void overlay_main()
 // Crash safety: log where it crashed, and don't start at the same level again
 // ===========================================================================
 static wchar_t g_crash_log_path[MAX_PATH * 2];
+static wchar_t g_crash_dump_path[MAX_PATH * 2];
+static DWORD g_main_tid = 0;
 
-static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
+// MiniDumpWriteDump from dbghelp.dll, loaded at start (not while crashing).
+typedef BOOL (WINAPI *MiniDumpWriteDump_t)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
+                                           PMINIDUMP_EXCEPTION_INFORMATION,
+                                           PMINIDUMP_USER_STREAM_INFORMATION,
+                                           PMINIDUMP_CALLBACK_INFORMATION);
+static MiniDumpWriteDump_t g_write_dump = nullptr;
+
+// A stack overflow leaves the crashed thread almost no stack, not even
+// enough to write the log. Reserve some for the crash handler on every
+// thread of ours, and do the real work on a fresh thread (crash_report).
+void lt_reserve_crash_stack()
 {
-    void* addr = ep->ExceptionRecord->ExceptionAddress;
+    ULONG sz = 64 * 1024;
+    SetThreadStackGuarantee(&sz);
+}
+
+struct crash_info {
+    EXCEPTION_POINTERS* ep;
+    DWORD tid;
+};
+
+static void crash_write(HANDLE f, const char* fmt, ...)
+{
+    char line[1024];
+    va_list ap; va_start(ap, fmt);
+    int n = _vsnprintf(line, sizeof(line) - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) n = (int)strlen(line);
+    DWORD w;
+    WriteFile(f, line, (DWORD)n, &w, nullptr);
+}
+
+static void crash_write_addr(HANDLE f, const char* prefix, DWORD64 addr)
+{
     HMODULE mod = nullptr;
     wchar_t modname[MAX_PATH] = L"?";
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)addr, &mod);
+                       (LPCWSTR)(ULONG_PTR)addr, &mod);
     if (mod) GetModuleFileNameW(mod, modname, MAX_PATH);
-    // No locks or heap work here: write directly.
+    const wchar_t* base = wcsrchr(modname, L'\\');
+    crash_write(f, "%s%ls+0x%llX\r\n", prefix, base ? base + 1 : modname,
+                (unsigned long long)(addr - (DWORD64)(ULONG_PTR)mod));
+}
+
+// Runs on its own thread with a fresh stack while the crashed thread waits.
+static DWORD WINAPI crash_report(LPVOID param)
+{
+    crash_info* ci = (crash_info*)param;
+    EXCEPTION_RECORD* er = ci->ep->ExceptionRecord;
+    const char* thread = ci->tid == g_main_tid ? "main" : ci->tid == g_overlay_tid ? "overlay" : "other";
+
     HANDLE f = CreateFileW(g_crash_log_path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
     if (f != INVALID_HANDLE_VALUE) {
-        char line[1024];
-        int n = _snprintf(line, sizeof(line), "CRASH code 0x%08lX at %ls+0x%llX (level %d)\r\n",
-                          (unsigned long)ep->ExceptionRecord->ExceptionCode, modname,
-                          (unsigned long long)((char*)addr - (char*)mod), g_level.load());
-        DWORD w;
-        if (n > 0) WriteFile(f, line, (DWORD)n, &w, nullptr);
+        HMODULE mod = nullptr;
+        wchar_t modname[MAX_PATH] = L"?";
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)er->ExceptionAddress, &mod);
+        if (mod) GetModuleFileNameW(mod, modname, MAX_PATH);
+        SYSTEMTIME st; GetLocalTime(&st);
+        crash_write(f, "%04d-%02d-%02d %02d:%02d:%02d CRASH code 0x%08lX at %ls+0x%llX (level %d, %s thread %lu)\r\n",
+                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                    (unsigned long)er->ExceptionCode, modname,
+                    (unsigned long long)((char*)er->ExceptionAddress - (char*)mod),
+                    g_level.load(), thread, (unsigned long)ci->tid);
+#if defined(__x86_64__) || defined(_M_X64)
+        // Call stack of the crashed thread. A stack overflow shows the
+        // functions that keep calling each other.
+        CONTEXT ctx = *ci->ep->ContextRecord;
+        for (int i = 0; i < 64 && ctx.Rip; i++) {
+            char prefix[16];
+            _snprintf(prefix, sizeof(prefix), "  #%02d ", i);
+            crash_write_addr(f, prefix, ctx.Rip);
+            DWORD64 image = 0;
+            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image, nullptr);
+            if (fn) {
+                PVOID handler_data = nullptr;
+                DWORD64 frame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, fn, &ctx, &handler_data, &frame, nullptr);
+            } else {
+                // Leaf function: the return address is on top of the stack.
+                ctx.Rip = *(DWORD64*)ctx.Rsp;
+                ctx.Rsp += 8;
+            }
+        }
+#endif
         CloseHandle(f);
     }
+
+    if (g_write_dump) {
+        HANDLE d = CreateFileW(g_crash_dump_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (d != INVALID_HANDLE_VALUE) {
+            MINIDUMP_EXCEPTION_INFORMATION mei = { ci->tid, ci->ep, FALSE };
+            g_write_dump(GetCurrentProcess(), GetCurrentProcessId(), d,
+                         (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules),
+                         &mei, nullptr, nullptr);
+            CloseHandle(d);
+        }
+    }
+
     DWORD lvl = (DWORD)g_level.load();
     RegSetKeyValueW(HKEY_CURRENT_USER, REG_KEY, L"CrashedAtLevel", REG_DWORD, &lvl, sizeof(lvl));
+    return 0;
+}
+
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
+{
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1)) return EXCEPTION_CONTINUE_SEARCH;
+    crash_info ci = { ep, GetCurrentThreadId() };
+    HANDLE t = CreateThread(nullptr, 256 * 1024, crash_report, &ci, 0, nullptr);
+    if (t) {
+        WaitForSingleObject(t, 15000);
+        CloseHandle(t);
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -1478,6 +1574,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     CreateDirectoryW(g_cfg_dir.c_str(), nullptr);
     g_level = (int)std::min<DWORD>(reg_dword(L"Level", 2), 4);
     wcsncpy_s(g_crash_log_path, (g_cfg_dir + L"\\app.log").c_str(), _TRUNCATE);
+    wcsncpy_s(g_crash_dump_path, (g_cfg_dir + L"\\crash.dmp").c_str(), _TRUNCATE);
+    if (HMODULE dbg = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+        g_write_dump = (MiniDumpWriteDump_t)(void*)GetProcAddress(dbg, "MiniDumpWriteDump");
+    g_main_tid = GetCurrentThreadId();
+    lt_reserve_crash_stack();
     SetUnhandledExceptionFilter(crash_filter);
     // If the last run crashed at this level, start at a safe level instead so
     // the app stays usable.
@@ -1558,6 +1659,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
 
     g_overlay_thread = std::thread([] {
         g_overlay_tid = GetCurrentThreadId();
+        lt_reserve_crash_stack();
         overlay_main();
     });
 

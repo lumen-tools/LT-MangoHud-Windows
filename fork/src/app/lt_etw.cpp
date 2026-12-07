@@ -72,6 +72,7 @@ static void WINAPI on_event(PEVENT_RECORD ev)
 
 static void trace_thread()
 {
+    lt_reserve_crash_stack();
     EVENT_TRACE_LOGFILEW lf = {};
     lf.LoggerName = (LPWSTR)kSession;
     lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
@@ -127,6 +128,7 @@ start_result start()
     // ETW delivers real-time events in batches (about once per second), which
     // makes the frame-time graph jump. Flush every few ms for a smooth graph.
     g_flush_thread = std::thread([] {
+        lt_reserve_crash_stack();
         std::vector<char> b;
         while (g_running) {
             ControlTraceW(g_session, nullptr, make_props(b), EVENT_TRACE_CONTROL_FLUSH);
