@@ -286,11 +286,17 @@ static void write_mangohud_config()
 }
 
 // ===========================================================================
-// Bypass list: programs (exe file names) that never get the overlay.
-// Stored in HKCU\Software\LT MangoHud Windows, value "Bypass" (REG_MULTI_SZ).
+// Bypass list: programs that never get the overlay.
+// Stored in HKCU\Software\LT MangoHud Windows, value "Bypass" (REG_MULTI_SZ),
+// as full paths, e.g. "C:\RetroBat\retrobat.exe". A program counts as
+// bypassed when
+//   - its exe name is on the list,
+//   - it was started by a program on the list (launchers such as RetroBat
+//     start EmulationStation and the emulators as separate programs), or
+//   - it is in the folder of a program on the list, or a subfolder of it.
 // ===========================================================================
 static std::mutex g_bypass_mtx;
-static std::vector<std::wstring> g_bypass;   // file names as added, e.g. "Game.exe"
+static std::vector<std::wstring> g_bypass;   // full paths (older entries: file name only)
 
 static void load_bypass()
 {
@@ -321,14 +327,6 @@ static void save_bypass()
                     (DWORD)(data.size() * sizeof(wchar_t)));
 }
 
-static bool is_bypassed(const std::wstring& name)
-{
-    if (name.empty()) return false;
-    std::lock_guard<std::mutex> lk(g_bypass_mtx);
-    for (auto& n : g_bypass)
-        if (_wcsicmp(n.c_str(), name.c_str()) == 0) return true;
-    return false;
-}
 
 // ===========================================================================
 // Game detection
@@ -354,29 +352,140 @@ static const wchar_t* kNotGames[] = {
 
 // Exe names come from a process snapshot, so no handle to the game is needed
 // (anti-cheat protected games refuse handles).
-static std::wstring process_name(DWORD pid)
-{
-    static std::unordered_map<DWORD, std::wstring> cache;
-    static ULONGLONG cache_time = 0;
-    auto it = cache.find(pid);
-    if (it != cache.end() && GetTickCount64() - cache_time < 5000) return it->second;
+// Overlay thread only.
+struct proc_entry {
+    std::wstring name;     // lower case
+    DWORD parent = 0;
+    bool path_known = false;
+    std::wstring path;     // full exe path, lower case ("" if Windows refuses it)
+};
+static std::unordered_map<DWORD, proc_entry> g_procs;
 
-    cache.clear();
-    cache_time = GetTickCount64();
+static proc_entry* proc_lookup(DWORD pid)
+{
+    static ULONGLONG snap_time = 0;
+    auto it = g_procs.find(pid);
+    if (it != g_procs.end() && GetTickCount64() - snap_time < 5000) return &it->second;
+
+    g_procs.clear();
+    snap_time = GetTickCount64();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap != INVALID_HANDLE_VALUE) {
         PROCESSENTRY32W pe = { sizeof(pe) };
         if (Process32FirstW(snap, &pe)) {
             do {
-                std::wstring n = pe.szExeFile;
-                for (auto& c : n) c = (wchar_t)towlower(c);
-                cache[pe.th32ProcessID] = n;
+                proc_entry e;
+                e.name = pe.szExeFile;
+                for (auto& c : e.name) c = (wchar_t)towlower(c);
+                e.parent = pe.th32ParentProcessID;
+                g_procs[pe.th32ProcessID] = e;
             } while (Process32NextW(snap, &pe));
         }
         CloseHandle(snap);
     }
-    it = cache.find(pid);
-    return it != cache.end() ? it->second : std::wstring();
+    it = g_procs.find(pid);
+    return it != g_procs.end() ? &it->second : nullptr;
+}
+
+static std::wstring process_name(DWORD pid)
+{
+    proc_entry* e = proc_lookup(pid);
+    return e ? e->name : std::wstring();
+}
+
+static const std::wstring& process_path(DWORD pid)
+{
+    static const std::wstring empty;
+    proc_entry* e = proc_lookup(pid);
+    if (!e) return empty;
+    if (!e->path_known) {
+        e->path_known = true;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (h) {
+            wchar_t buf[MAX_PATH * 2];
+            DWORD n = MAX_PATH * 2;
+            if (QueryFullProcessImageNameW(h, 0, buf, &n)) {
+                e->path.assign(buf, n);
+                for (auto& c : e->path) c = (wchar_t)towlower(c);
+            }
+            CloseHandle(h);
+        }
+    }
+    return e->path;
+}
+
+static std::wstring lower(std::wstring s)
+{
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+// Folders too general to bypass everything inside them (a program added from
+// C:\, Program Files, Downloads, ...): there only the program itself counts.
+static bool folder_rule_allowed(const std::wstring& dir)
+{
+    if (dir.size() <= 3) return false;   // "c:" or "c:\"
+    static std::vector<std::wstring> general;
+    if (general.empty()) {
+        const KNOWNFOLDERID* ids[] = {
+            &FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86, &FOLDERID_ProgramFilesCommon,
+            &FOLDERID_ProgramFilesCommonX86, &FOLDERID_Windows, &FOLDERID_System, &FOLDERID_SystemX86,
+            &FOLDERID_Desktop, &FOLDERID_PublicDesktop, &FOLDERID_Downloads, &FOLDERID_Documents,
+            &FOLDERID_Profile, &FOLDERID_ProgramData, &FOLDERID_UserProgramFiles,
+            &FOLDERID_LocalAppData, &FOLDERID_RoamingAppData,
+        };
+        for (auto id : ids) {
+            std::wstring f = lower(known_folder(*id));
+            while (!f.empty() && f.back() == L'\\') f.pop_back();
+            if (!f.empty()) general.push_back(f);
+        }
+        general.push_back(L"");   // marks the list as filled, even if no folder was found
+    }
+    for (auto& g : general)
+        if (!g.empty() && g == dir) return false;
+    return true;
+}
+
+// Overlay thread only.
+static bool is_bypassed(DWORD pid)
+{
+    struct rule { std::wstring name, dir; };
+    std::vector<rule> rules;
+    {
+        std::lock_guard<std::mutex> lk(g_bypass_mtx);
+        if (g_bypass.empty()) return false;
+        for (auto& b : g_bypass) {
+            std::wstring l = lower(b);
+            size_t slash = l.find_last_of(L'\\');
+            rule r;
+            r.name = slash == std::wstring::npos ? l : l.substr(slash + 1);
+            if (slash != std::wstring::npos) {
+                std::wstring d = l.substr(0, slash);
+                if (folder_rule_allowed(d)) r.dir = d + L"\\";
+            }
+            rules.push_back(r);
+        }
+    }
+
+    // The program itself and the programs that started it.
+    DWORD cur = pid;
+    std::vector<DWORD> seen;
+    for (int depth = 0; depth < 16 && cur > 4; depth++) {
+        if (std::find(seen.begin(), seen.end(), cur) != seen.end()) break;
+        seen.push_back(cur);
+        proc_entry* e = proc_lookup(cur);
+        if (!e) break;
+        for (auto& r : rules)
+            if (e->name == r.name) return true;
+        cur = e->parent;
+    }
+
+    // Programs in the folder (or a subfolder) of a program on the list.
+    const std::wstring& path = process_path(pid);
+    if (!path.empty())
+        for (auto& r : rules)
+            if (!r.dir.empty() && path.compare(0, r.dir.size(), r.dir) == 0) return true;
+    return false;
 }
 
 static bool is_not_game(const std::wstring& name)
@@ -466,8 +575,19 @@ static target_t pick_target_impl(HWND own_overlay)
 
     // Program on the bypass list in front: no overlay at all, not even with
     // "Show always".
-    if (fg && fg_pid && fg_pid != GetCurrentProcessId() && is_bypassed(process_name(fg_pid)))
-        return t;
+    if (fg && fg_pid && fg_pid != GetCurrentProcessId()) {
+        bool bypass = is_bypassed(fg_pid);
+        static DWORD logged_pid = 0;
+        static bool logged_bypass = false;
+        if (fg_pid != logged_pid || bypass != logged_bypass) {
+            logged_pid = fg_pid;
+            logged_bypass = bypass;
+            const std::wstring& path = process_path(fg_pid);
+            log_line(L"foreground %ls (pid %lu)%ls", path.empty() ? process_name(fg_pid).c_str() : path.c_str(),
+                     (unsigned long)fg_pid, bypass ? L": bypassed" : L"");
+        }
+        if (bypass) return t;
+    }
 
     bool is_game = false;
     RECT game_rect = mon;
@@ -1096,14 +1216,15 @@ static void bp_add(HWND w)
     if (!GetOpenFileNameW(&ofn)) return;
 
     // One file: buf = full path. Several: buf = folder \0 name \0 name \0 \0.
-    std::vector<std::wstring> names;
+    std::vector<std::wstring> names;   // full paths
     const wchar_t* first = buf.data();
     const wchar_t* next = first + wcslen(first) + 1;
     if (!*next) {
-        const wchar_t* slash = wcsrchr(first, L'\\');
-        names.push_back(slash ? slash + 1 : first);
+        names.push_back(first);
     } else {
-        for (; *next; next += wcslen(next) + 1) names.push_back(next);
+        std::wstring dir = first;
+        if (!dir.empty() && dir.back() != L'\\') dir += L'\\';
+        for (; *next; next += wcslen(next) + 1) names.push_back(dir + next);
     }
 
     std::wstring last;
@@ -1163,7 +1284,7 @@ static void bp_create_controls(HWND w)
     g_bp_font = CreateFontIndirectW(&ncm.lfMessageFont);
 
     auto S = [&](int v) { return MulDiv(v, dpi, 96); };
-    int x = S(16), y = S(14), cw = S(340), bw = S(90), bh = S(30), lh = S(240);
+    int x = S(16), y = S(14), cw = S(460), bw = S(90), bh = S(30), lh = S(240);
     auto ctl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, DWORD exstyle,
                    int cx, int cy, int cww, int chh, int id) {
         HWND c = CreateWindowExW(exstyle, cls, text, WS_CHILD | WS_VISIBLE | style, cx, cy, cww, chh, w,
@@ -1171,8 +1292,9 @@ static void bp_create_controls(HWND w)
         SendMessageW(c, WM_SETFONT, (WPARAM)g_bp_font, TRUE);
     };
 
-    ctl(L"STATIC", L"The overlay is never shown for these programs:", 0, 0, x, y, cw, S(22), IDC_BP_TEXT);
-    y += S(26);
+    ctl(L"STATIC", L"The overlay is never shown for these programs, for programs they start, "
+                   L"and for programs in their folder:", 0, 0, x, y, cw, S(40), IDC_BP_TEXT);
+    y += S(46);
     ctl(L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_WANTKEYBOARDINPUT, WS_EX_CLIENTEDGE,
         x, y, cw, lh, IDC_BP_LIST);
     y += lh + S(12);
