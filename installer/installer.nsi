@@ -3,7 +3,7 @@ ManifestDPIAware true
 SetCompressor /SOLID lzma
 
 !define APPNAME   "LT MangoHud Windows"
-!define VERSION   "1.5.2"
+!define VERSION   "1.5.3"
 !define EXE       "LTMangoHudWindows.exe"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\LT MangoHud Windows"
 !define OLDKEY    "Software\Microsoft\Windows\CurrentVersion\Uninstall\MangoHud Overlay"
