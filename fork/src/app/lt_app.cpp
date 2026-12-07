@@ -704,6 +704,10 @@ struct overlay_gfx {
         fac->Release(); ad->Release();
         if (FAILED(hr)) { log_line(L"CreateSwapChainForComposition failed 0x%08lx", (unsigned long)hr); xdev->Release(); return false; }
 
+        // The overlay draws very little, but when a game and Lossless Scaling
+        // keep the GPU busy, that little waited seconds for its turn. We run
+        // elevated, so Windows allows a higher GPU priority.
+        xdev->SetGPUThreadPriority(7);
         hr = DCompositionCreateDevice(xdev, __uuidof(IDCompositionDevice), (void**)&dcomp);
         xdev->Release();
         if (FAILED(hr)) { log_line(L"DCompositionCreateDevice failed 0x%08lx", (unsigned long)hr); return false; }
@@ -792,6 +796,7 @@ static void overlay_main()
     sw_stats.font_params_hash = params.font_params_hash;
 
     bool visible = false;
+    int ow = 0, oh = 0;   // overlay window size: only the HUD's area, not the whole game
     RECT cur = {};
     target_t tgt;
     ULONGLONG last_pick = 0, last_topmost = 0, last_frame = 0, last_hw = 0, last_tick = GetTickCount64();
@@ -868,8 +873,10 @@ static void overlay_main()
         if (w < 1 || h < 1) { Sleep(100); continue; }
         if (memcmp(&cur, &tgt.rect, sizeof(RECT)) != 0 || !visible) {
             cur = tgt.rect;
-            gfx.resize(w, h);
-            SetWindowPos(gfx.hwnd, HWND_TOPMOST, cur.left, cur.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if (ow < 1 || oh < 1) { ow = w; oh = h; }
+            ow = std::min(ow, w); oh = std::min(oh, h);
+            gfx.resize(ow, oh);
+            SetWindowPos(gfx.hwnd, HWND_TOPMOST, cur.left, cur.top, ow, oh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             visible = true;
             last_topmost = now;
         } else if (now - last_topmost > 1000) {
@@ -956,7 +963,30 @@ static void overlay_main()
             ImGui::Render();
         }
 
-        if (!gfx.rtv) gfx.resize(w, h);
+        // Shrink the overlay window to the area the HUD actually covers. A
+        // transparent window over the whole screen made Windows blend the full
+        // screen for every frame, which stalled the overlay for seconds over
+        // games scaled by Lossless Scaling.
+        {
+            ImDrawData* dd = ImGui::GetDrawData();
+            float mx = 0, my = 0;
+            for (int i = 0; dd && i < dd->CmdListsCount; i++)
+                for (const ImDrawVert& v : dd->CmdLists[i]->VtxBuffer) {
+                    if (v.pos.x > mx) mx = v.pos.x;
+                    if (v.pos.y > my) my = v.pos.y;
+                }
+            if (mx > 0 && my > 0) {
+                int nw = std::min(w, ((int)mx + 16 + 63) / 64 * 64);
+                int nh = std::min(h, ((int)my + 16 + 63) / 64 * 64);
+                if (nw != ow || nh != oh) {
+                    ow = nw; oh = nh;
+                    gfx.resize(ow, oh);
+                    SetWindowPos(gfx.hwnd, HWND_TOPMOST, cur.left, cur.top, ow, oh, SWP_NOACTIVATE);
+                }
+            }
+        }
+
+        if (!gfx.rtv) gfx.resize(ow, oh);
         if (!gfx.rtv) { Sleep(50); continue; }
         const float clear[4] = { 0, 0, 0, 0 };
         gfx.ctx->OMSetRenderTargets(1, &gfx.rtv, nullptr);
@@ -981,7 +1011,7 @@ static void overlay_main()
                 if (fg) GetWindowRect(fg, &fr);
                 log_line(L"diag pid %lu rect %ldx%ld fg %ldx%ld etw %d/s: loops %u frames %u maxgap %ums "
                          L"maxloop %ums present ok %u busy %u err %u (0x%08lx) lost %lu",
-                         (unsigned long)tgt.pid, cur.right - cur.left, cur.bottom - cur.top,
+                         (unsigned long)tgt.pid, (long)ow, (long)oh,
                          fr.right - fr.left, fr.bottom - fr.top, lt_etw::presents_last_second(tgt.pid),
                          dg.loops, dg.frames, dg.max_gap, dg.max_loop, dg.ok, dg.busy, dg.err,
                          dg.last_err, lt_etw::events_lost());
