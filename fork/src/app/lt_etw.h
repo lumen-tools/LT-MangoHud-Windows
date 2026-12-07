@@ -23,4 +23,7 @@ int presents_last_second(DWORD pid);
 // for that pid. Other pids keep only a small backlog.
 std::vector<uint64_t> drain(DWORD pid);
 
+// Events Windows dropped because the buffers were full (since start).
+unsigned long events_lost();
+
 }

@@ -819,6 +819,12 @@ static void overlay_main()
             ULONGLONG t = GetTickCount64();
             if (t - caps_last >= (t - caps_start < 60000 ? 3000u : 10000u)) {
                 caps_last = t;
+                static unsigned long lost_logged = 0;
+                unsigned long lost = lt_etw::events_lost();
+                if (lost > lost_logged) {
+                    log_line(L"ETW: %lu events lost", lost);
+                    lost_logged = lost;
+                }
                 if (update_hide_lines()) {
                     write_mangohud_config();
                     log_line(L"sensor fields updated");

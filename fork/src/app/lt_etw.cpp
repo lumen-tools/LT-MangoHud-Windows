@@ -93,14 +93,58 @@ static EVENT_TRACE_PROPERTIES* make_props(std::vector<char>& buf)
     p->Wnode.ClientContext = 1; // QPC timestamps
     p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
     p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-    // Small buffers so events are delivered quickly (see flush thread).
-    p->BufferSize = 4;       // KB
-    p->MinimumBuffers = 8;
+    // The flush thread delivers events quickly, so buffers can be larger.
+    // Small buffers (4 KB x 8) overflowed while Lossless Scaling was
+    // scaling a game: many more GPU events, events got lost and the overlay
+    // froze for seconds.
+    p->BufferSize = 64;      // KB
+    p->MinimumBuffers = 16;
+    p->MaximumBuffers = 128;
     p->FlushTimer = 1;       // seconds (the minimum); we flush more often ourselves
     return p;
 }
 
+// Only the one event we use from each provider: everything else would only
+// fill the buffers. Falls back to no filter where Windows refuses it.
+struct event_id_filter {
+    BOOLEAN FilterIn;
+    UCHAR   Reserved;
+    USHORT  Count;
+    USHORT  Events[1];
+};
+
+static ULONG enable_provider(const GUID* guid, ULONGLONG keywords, USHORT event_id)
+{
+    event_id_filter f = {};
+    f.FilterIn = TRUE;
+    f.Count = 1;
+    f.Events[0] = event_id;
+    EVENT_FILTER_DESCRIPTOR d = {};
+    d.Ptr = (ULONGLONG)(ULONG_PTR)&f;
+    d.Size = sizeof(f);
+    d.Type = 0x80000200;   // EVENT_FILTER_TYPE_EVENT_ID
+    ENABLE_TRACE_PARAMETERS tp = {};
+    tp.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
+    tp.EnableFilterDesc = &d;
+    tp.FilterDescCount = 1;
+    ULONG r = EnableTraceEx2(g_session, guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                             TRACE_LEVEL_INFORMATION, keywords, 0, 0, &tp);
+    if (r != ERROR_SUCCESS)
+        r = EnableTraceEx2(g_session, guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                           TRACE_LEVEL_INFORMATION, keywords, 0, 0, nullptr);
+    return r;
+}
+
 namespace lt_etw {
+
+unsigned long events_lost()
+{
+    if (!g_running) return 0;
+    std::vector<char> buf;
+    EVENT_TRACE_PROPERTIES* p = make_props(buf);
+    if (ControlTraceW(g_session, nullptr, p, EVENT_TRACE_CONTROL_QUERY) != ERROR_SUCCESS) return 0;
+    return p->EventsLost + p->RealTimeBuffersLost;
+}
 
 start_result start()
 {
@@ -112,12 +156,9 @@ start_result start()
     if (st == ERROR_ACCESS_DENIED) return start_result::access_denied;
     if (st != ERROR_SUCCESS) return start_result::failed;
 
-    ULONG a = EnableTraceEx2(g_session, &kDxgKrnl, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                             TRACE_LEVEL_INFORMATION, 0x8000001 /* Base | Present */, 0, 0, nullptr);
-    ULONG b = EnableTraceEx2(g_session, &kDXGI, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                             TRACE_LEVEL_INFORMATION, 0, 0, 0, nullptr);
-    ULONG c = EnableTraceEx2(g_session, &kD3D9, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                             TRACE_LEVEL_INFORMATION, 0, 0, 0, nullptr);
+    ULONG a = enable_provider(&kDxgKrnl, 0x8000001 /* Base | Present */, 184);
+    ULONG b = enable_provider(&kDXGI, 0, 42);
+    ULONG c = enable_provider(&kD3D9, 0, 1);
     if (a != ERROR_SUCCESS && b != ERROR_SUCCESS && c != ERROR_SUCCESS) {
         ControlTraceW(g_session, nullptr, make_props(buf), EVENT_TRACE_CONTROL_STOP);
         g_session = 0;
