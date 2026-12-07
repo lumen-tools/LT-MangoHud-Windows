@@ -68,10 +68,10 @@ enum { MODE_GAMES = 0, MODE_ALWAYS = 1 };
 enum {
     IDM_LEVEL0 = 1000, IDM_LEVEL1, IDM_LEVEL2, IDM_LEVEL3, IDM_LEVEL4,
     IDM_MODE_GAMES = 1050, IDM_MODE_ALWAYS,
-    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS, IDM_LS_WGC, IDM_LS_DXGI,
+    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS,
     IDC_RADIO0 = 2000, IDC_RADIO1, IDC_RADIO2, IDC_RADIO3, IDC_RADIO4,
     IDC_MODE_GAMES = 2050, IDC_MODE_ALWAYS,
-    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS, IDC_LS_WGC, IDC_LS_DXGI,
+    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS,
     IDC_BP_TEXT = 2200, IDC_BP_LIST, IDC_BP_ADD, IDC_BP_DELETE, IDC_BP_CLOSE,
 };
 
@@ -94,15 +94,6 @@ static UINT g_taskbar_created;
 static std::wstring g_cfg_dir;
 static std::atomic<int> g_level{2};
 static std::atomic<int> g_mode{MODE_GAMES};
-// While Lossless Scaling scales a game: show the overlay in its picture
-// (needs "DXGI" capture in Lossless Scaling) or hide it.
-static std::atomic<bool> g_ls_show{true};
-// Option 0 hides the overlay while Lossless Scaling scales, option 1 shows it
-// in the scaled picture.
-static const wchar_t* kCaptureNames[2] = {
-    L"Works better with: WGC",
-    L"Works better with: DXGI (e.g. Lossless Scaling)",
-};
 static std::atomic<bool> g_quit{false};
 static DWORD g_overlay_tid = 0;
 static std::thread g_overlay_thread;
@@ -924,20 +915,22 @@ static void overlay_main()
         if (now - last_pick >= 250) {
             last_pick = now;
             tgt = pick_target(gfx.hwnd);
-            // While Lossless Scaling scales the game, sit right below its
-            // window (above the game): Windows then does not have to blend
-            // the overlay over the scaled picture for every frame, and
-            // Lossless Scaling's DXGI capture takes the overlay into the
-            // scaled picture.
+            // While Lossless Scaling scales the game, hide the overlay from
+            // screen capture (like Lossless Scaling does with its own window).
+            // Otherwise its "DXGI" capture would take every overlay update as
+            // a new game frame: wrong base frame rate and uneven pacing.
+            // Only then, so screenshots and recordings still show it.
             HWND ls = (tgt.show && !tgt.desktop) ? find_ls_window(tgt.rect) : nullptr;
             if (ls != ls_wnd) {
                 ls_wnd = ls;
-                log_line(ls ? L"Lossless Scaling window found: overlay below it" : L"overlay topmost");
+                BOOL ok = SetWindowDisplayAffinity(gfx.hwnd, ls ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
+                log_line(L"Lossless Scaling %ls (capture exclusion %ls)", ls ? L"scaling" : L"not scaling",
+                         ok ? L"ok" : L"failed");
                 last_topmost = 0;
             }
         }
 
-        bool want = tgt.show && g_level.load() > 0 && !(ls_wnd && !g_ls_show.load());
+        bool want = tgt.show && g_level.load() > 0;
         if (!want) {
             if (visible) { ShowWindow(gfx.hwnd, SW_HIDE); visible = false; }
             if (tgt.pid) lt_etw::drain(tgt.pid);
@@ -952,12 +945,12 @@ static void overlay_main()
             if (ow < 1 || oh < 1) { ow = w; oh = h; }
             ow = std::min(ow, w); oh = std::min(oh, h);
             gfx.resize(ow, oh);
-            SetWindowPos(gfx.hwnd, ls_wnd ? ls_wnd : HWND_TOPMOST, cur.left, cur.top, ow, oh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(gfx.hwnd, HWND_TOPMOST, cur.left, cur.top, ow, oh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             visible = true;
             last_topmost = now;
         } else if (now - last_topmost > 1000) {
             // Fullscreen games are often topmost too; stay above them.
-            SetWindowPos(gfx.hwnd, ls_wnd ? ls_wnd : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(gfx.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             last_topmost = now;
         }
 
@@ -1298,16 +1291,6 @@ static void ui_sync()
     for (int i = 0; i < 2; i++)
         SendDlgItemMessageW(g_ui, IDC_MODE_GAMES + i, BM_SETCHECK, i == g_mode.load() ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_ui, IDC_AUTOSTART, BM_SETCHECK, autostart_enabled() ? BST_CHECKED : BST_UNCHECKED, 0);
-    for (int i = 0; i < 2; i++)
-        SendDlgItemMessageW(g_ui, IDC_LS_WGC + i, BM_SETCHECK, i == (g_ls_show.load() ? 1 : 0) ? BST_CHECKED : BST_UNCHECKED, 0);
-}
-
-static void apply_ls_show(bool on)
-{
-    g_ls_show = on;
-    set_reg_dword(L"ShowInLosslessScaling", on ? 1 : 0);
-    ui_sync();
-    log_line(L"show while Lossless Scaling scales: %d", on ? 1 : 0);
 }
 
 static void apply_level(int level)
@@ -1340,10 +1323,6 @@ static void show_menu()
     for (int i = 0; i < 2; i++)
         AppendMenuW(m, MF_STRING, IDM_MODE_GAMES + i, kModeNames[i]);
     CheckMenuRadioItem(m, IDM_MODE_GAMES, IDM_MODE_ALWAYS, IDM_MODE_GAMES + g_mode.load(), MF_BYCOMMAND);
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    for (int i = 0; i < 2; i++)
-        AppendMenuW(m, MF_STRING, IDM_LS_WGC + i, kCaptureNames[i]);
-    CheckMenuRadioItem(m, IDM_LS_WGC, IDM_LS_DXGI, IDM_LS_WGC + (g_ls_show.load() ? 1 : 0), MF_BYCOMMAND);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
     AppendMenuW(m, MF_STRING, IDM_BYPASS, L"Bypass…");
@@ -1379,7 +1358,7 @@ static void ui_create_controls(HWND w)
     g_font_bold = CreateFontIndirectW(&ncm.lfMessageFont);
 
     auto S = [&](int v) { return MulDiv(v, dpi, 96); };
-    int x = S(20), y = S(16), cw = S(340), rh = S(26);
+    int x = S(20), y = S(16), cw = S(290), rh = S(26);
     auto ctl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int cx, int cy, int cww, int chh, int id, HFONT f) {
         HWND c = CreateWindowW(cls, text, WS_CHILD | WS_VISIBLE | style, cx, cy, cww, chh, w,
                                (HMENU)(INT_PTR)id, g_inst, nullptr);
@@ -1399,12 +1378,6 @@ static void ui_create_controls(HWND w)
     for (int i = 0; i < 2; i++) {
         ctl(L"BUTTON", kModeNames[i], WS_TABSTOP | BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP : 0),
             x + S(8), y, cw, rh, IDC_MODE_GAMES + i, g_font);
-        y += rh;
-    }
-    y += S(12);
-    for (int i = 0; i < 2; i++) {
-        ctl(L"BUTTON", kCaptureNames[i], WS_TABSTOP | BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP : 0),
-            x + S(8), y, cw, rh, IDC_LS_WGC + i, g_font);
         y += rh;
     }
     y += S(12);
@@ -1446,7 +1419,6 @@ static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if ((id == IDC_MODE_GAMES || id == IDC_MODE_ALWAYS) && HIWORD(wp) == BN_CLICKED) apply_mode(id - IDC_MODE_GAMES);
         else if (id == IDC_AUTOSTART) { set_autostart(SendDlgItemMessageW(w, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED); ui_sync(); }
         else if (id == IDC_BYPASS) open_bypass();
-        else if ((id == IDC_LS_WGC || id == IDC_LS_DXGI) && HIWORD(wp) == BN_CLICKED) apply_ls_show(id == IDC_LS_DXGI);
         else if (id == IDC_EXIT) do_exit();
         else if (id == IDCANCEL) DestroyWindow(w);
         return 0;
@@ -1706,7 +1678,6 @@ static LRESULT CALLBACK main_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if (id == IDM_AUTOSTART) { set_autostart(!autostart_enabled()); ui_sync(); }
         else if (id == IDM_OPEN) open_ui();
         else if (id == IDM_BYPASS) open_bypass();
-        else if (id == IDM_LS_WGC || id == IDM_LS_DXGI) apply_ls_show(id == IDM_LS_DXGI);
         else if (id == IDM_EXIT) do_exit();
         return 0;
     }
@@ -1796,7 +1767,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
         }
     }
     g_mode = reg_dword(L"Mode", MODE_GAMES) == MODE_ALWAYS ? MODE_ALWAYS : MODE_GAMES;
-    g_ls_show = reg_dword(L"ShowInLosslessScaling", 1) != 0;
     load_bypass();
     write_mangohud_config();
     log_line(L"start (level %d, mode %d, %d bypassed)", g_level.load(), g_mode.load(), (int)g_bypass.size());
