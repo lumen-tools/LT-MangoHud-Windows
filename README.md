@@ -8,7 +8,7 @@ Pick a level from 1 to 4, the same levels as the Steam Deck's performance overla
 ## Features
 
 - **Levels 0–4**: Off, Frame rate, Horizontal bar, Extended, Detailed
-- **Show 1% low (levels 2–4)**: adds the 1% low frame rate to levels 2, 3 and 4, right after the frame rate, the same way the Decky plugin [MangoHud 1% Low](https://github.com/lumen-tools/Decky-MangoHud-1-Percent-Low) does on SteamOS. Useful for choosing a frame-rate limit: set it at or just below the 1% low. To make room for it, level 2 then leaves out the CPU and GPU power, and level 4 the debug frame-time graph and "Display Hz" The value covers the last 10,000 frames and starts over when you switch to another game
+- **Show 1% low (levels 2–4)**: adds the 1% low frame rate to levels 2, 3 and 4, right after the frame rate, the same way the Decky plugin [MangoHud 1% Low](https://github.com/lumen-tools/MangoHud-1-Percent-Low) does on SteamOS. Useful for choosing a frame-rate limit: set it at or just below the 1% low. To make room for it, level 2 then leaves out the CPU and GPU power, and level 4 the debug frame-time graph and "Display Hz" The value covers the last 10,000 frames and starts over when you switch to another game
 - **Show only in games** or **Show always**
 - **Overlay size**: "Same size on every screen" (24 px at 1080p, in proportion to the screen height) or "Like Linux" (always 24 px, like MangoHud on Linux and SteamOS)
 - **Tray icon**: right-click for the menu, left-click for a small settings window
