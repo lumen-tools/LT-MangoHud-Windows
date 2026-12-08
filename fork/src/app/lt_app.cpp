@@ -278,14 +278,16 @@ static bool update_hide_lines()
 // preset N. Level 2 is a horizontal bar in the order of the preset options, so
 // it is written out with fps_metrics right after fps; levels 3 and 4 use the
 // fixed layout (fps_metrics right below the frame rate) and inherit.
+// To make room for it, level 2 leaves out the CPU and GPU power, and level 4
+// the frame-time debug graph and "Display Hz" (as the Decky plugin does).
 static const char kOnePctPresets[] =
     "# Written by LT MangoHud Windows for \"Show 1% low\". Removed when it is turned off.\n"
     "[preset 2]\n"
     "horizontal=1\nlegacy_layout=0\nfps=1\nfps_metrics=0.01\ntable_columns=20\nframe_timing=1\n"
     "frametime=0\ncpu_stats=1\ngpu_stats=1\nram=1\nvram=1\nbattery=1\nhud_no_margin=1\n"
-    "gpu_power=1\ncpu_power=1\nbattery_watt=1\nbattery_time=1\n"
+    "gpu_power=0\ncpu_power=0\nbattery_watt=1\nbattery_time=1\n"
     "\n[preset 3]\ninherit\nfps_metrics=0.01\n"
-    "\n[preset 4]\ninherit\nfps_metrics=0.01\n";
+    "\n[preset 4]\ninherit\nfps_metrics=0.01\ndebug=0\nrefresh_rate=0\n";
 
 static void write_presets_file()
 {
