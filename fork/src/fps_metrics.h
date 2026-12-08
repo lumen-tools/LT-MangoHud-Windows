@@ -157,6 +157,14 @@ class fpsMetrics {
             resetting = false;
         }
 
+        // Forget all frames and values (LT MangoHud Windows: a new game).
+        void clear() {
+            std::lock_guard<std::mutex> lock(mtx);
+            frametimes.clear();
+            for (auto& m : metrics)
+                m.value = 0.0f;
+        }
+
         std::vector<metric_t> copy_metrics() {
             std::lock_guard<std::mutex> lock(mtx);
             return metrics;

@@ -4,7 +4,8 @@
 // Windows' own present events (ETW), like PresentMon.
 //
 // UI: tray icon (right-click menu) + small settings window with the same
-// options: overlay level 0-4, show always / only in games, start with Windows,
+// options: overlay level 0-4, 1% low on/off (levels 2-4), show always / only in
+// games, overlay size, start with Windows,
 // and a "Bypass" list of programs (.exe) that never get the overlay.
 
 #include <windows.h>
@@ -42,6 +43,7 @@
 #include "../cpu.h"
 #include "../gpu.h"
 #include "lt_etw.h"
+#include "../fps_metrics.h"
 
 extern overlay_params* _params;
 extern uint32_t get_device_id_dxgi();
@@ -70,11 +72,11 @@ enum {
     IDM_LEVEL0 = 1000, IDM_LEVEL1, IDM_LEVEL2, IDM_LEVEL3, IDM_LEVEL4,
     IDM_MODE_GAMES = 1050, IDM_MODE_ALWAYS,
     IDM_SCALE_SCREEN = 1060, IDM_SCALE_LINUX,
-    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS,
+    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS, IDM_ONE_PCT,
     IDC_RADIO0 = 2000, IDC_RADIO1, IDC_RADIO2, IDC_RADIO3, IDC_RADIO4,
     IDC_MODE_GAMES = 2050, IDC_MODE_ALWAYS,
     IDC_SCALE_SCREEN = 2060, IDC_SCALE_LINUX, IDC_TITLE3,
-    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS,
+    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS, IDC_ONE_PCT,
     IDC_BP_TEXT = 2200, IDC_BP_LIST, IDC_BP_ADD, IDC_BP_DELETE, IDC_BP_CLOSE,
 };
 
@@ -102,6 +104,8 @@ static std::wstring g_cfg_dir;
 static std::atomic<int> g_level{2};
 static std::atomic<int> g_mode{MODE_GAMES};
 static std::atomic<int> g_scale{SCALE_SCREEN};
+static std::atomic<bool> g_one_pct{false};   // show the 1% low in levels 2-4
+static const wchar_t* kOnePctName = L"Show 1% low (levels 2–4)";
 static std::atomic<bool> g_quit{false};
 static DWORD g_overlay_tid = 0;
 static std::thread g_overlay_thread;
@@ -268,6 +272,32 @@ static bool update_hide_lines()
     return true;
 }
 
+// The 1% low (MangoHud's fps_metrics=0.01) in levels 2-4, the same way the
+// Decky plugin "MangoHud 1% Low" adds it on SteamOS: MangoHud reads
+// %APPDATA%\MangoHud\presets.conf, where "[preset N]" replaces the built-in
+// preset N. Level 2 is a horizontal bar in the order of the preset options, so
+// it is written out with fps_metrics right after fps; levels 3 and 4 use the
+// fixed layout (fps_metrics right below the frame rate) and inherit.
+static const char kOnePctPresets[] =
+    "# Written by LT MangoHud Windows for \"Show 1% low\". Removed when it is turned off.\n"
+    "[preset 2]\n"
+    "horizontal=1\nlegacy_layout=0\nfps=1\nfps_metrics=0.01\ntable_columns=20\nframe_timing=1\n"
+    "frametime=0\ncpu_stats=1\ngpu_stats=1\nram=1\nvram=1\nbattery=1\nhud_no_margin=1\n"
+    "gpu_power=1\ncpu_power=1\nbattery_watt=1\nbattery_time=1\n"
+    "\n[preset 3]\ninherit\nfps_metrics=0.01\n"
+    "\n[preset 4]\ninherit\nfps_metrics=0.01\n";
+
+static void write_presets_file()
+{
+    std::wstring path = g_cfg_dir + L"\\presets.conf";
+    if (g_one_pct.load()) {
+        if (!write_text_file(path, kOnePctPresets))
+            log_line(L"could not write presets.conf (error %lu)", GetLastError());
+    } else if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        DeleteFileW(path.c_str());
+    }
+}
+
 // MangoHud reads %APPDATA%\MangoHud\MangoHud.conf and reloads it on change.
 static void write_mangohud_config()
 {
@@ -289,8 +319,12 @@ static void write_mangohud_config()
     cfg += "hide_engine_names=1\n";
     // "%T" (MangoHud default) is not understood by the Windows C runtime.
     cfg += "time_format=%H:%M:%S\n";
+    // Presets are read when MangoHud.conf is loaded: this line changes the file
+    // when the option changes, so MangoHud reloads and reads presets.conf again.
+    cfg += g_one_pct.load() ? "# 1% low: on (presets.conf)\n" : "# 1% low: off\n";
     if (cfg == g_last_cfg) return;
     g_last_cfg = cfg;
+    write_presets_file();
     if (!write_text_file(g_cfg_dir + L"\\MangoHud.conf", cfg))
         log_line(L"could not write MangoHud.conf (error %lu)", GetLastError());
 }
@@ -878,6 +912,7 @@ static void overlay_main()
     target_t tgt;
     ULONGLONG last_pick = 0, last_topmost = 0, last_frame = 0, last_hw = 0, last_tick = GetTickCount64();
     DWORD last_pid = 0;
+    bool new_target = false;
     ULONGLONG last_desktop_draw = 0;
     LARGE_INTEGER qf, q0, q1;
     QueryPerformanceFrequency(&qf);
@@ -977,9 +1012,16 @@ static void overlay_main()
             sw_stats.last_present_time = 0;
             sw_stats.n_frames_since_update = 0;
             sw_stats.last_fps_update = os_time_get_nano();
+            new_target = true;
         }
         {
             std::lock_guard<std::mutex> lk(notifier.mutex);
+            // The 1% low covers the last 10,000 frames: start over for a new
+            // game (or the desktop), so it never mixes two programs.
+            if (new_target) {
+                new_target = false;
+                if (fpsmetrics) fpsmetrics->clear();
+            }
             std::vector<uint64_t> frames;
             if (tgt.desktop)
                 last_desktop_draw = now;
@@ -1301,6 +1343,7 @@ static void ui_sync()
     for (int i = 0; i < 2; i++)
         SendDlgItemMessageW(g_ui, IDC_SCALE_SCREEN + i, BM_SETCHECK, i == g_scale.load() ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_ui, IDC_AUTOSTART, BM_SETCHECK, autostart_enabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(g_ui, IDC_ONE_PCT, BM_SETCHECK, g_one_pct.load() ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 static void apply_level(int level)
@@ -1312,6 +1355,15 @@ static void apply_level(int level)
     tray_update();
     ui_sync();
     log_line(L"level %d", level);
+}
+
+static void apply_one_pct(bool on)
+{
+    g_one_pct = on;
+    set_reg_dword(L"OnePercentLow", on ? 1 : 0);
+    write_mangohud_config();
+    ui_sync();
+    log_line(L"1%% low %ls", on ? L"on" : L"off");
 }
 
 static void apply_mode(int mode)
@@ -1339,6 +1391,8 @@ static void show_menu()
     for (int i = 0; i < 5; i++)
         AppendMenuW(m, MF_STRING, IDM_LEVEL0 + i, kLevelNames[i]);
     CheckMenuRadioItem(m, IDM_LEVEL0, IDM_LEVEL4, IDM_LEVEL0 + g_level.load(), MF_BYCOMMAND);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_one_pct.load() ? MF_CHECKED : 0), IDM_ONE_PCT, kOnePctName);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     for (int i = 0; i < 2; i++)
         AppendMenuW(m, MF_STRING, IDM_MODE_GAMES + i, kModeNames[i]);
@@ -1396,6 +1450,9 @@ static void ui_create_controls(HWND w)
             x + S(8), y, cw, rh, IDC_RADIO0 + i, g_font);
         y += rh;
     }
+    y += S(6);
+    ctl(L"BUTTON", kOnePctName, WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, x + S(8), y, cw, rh, IDC_ONE_PCT, g_font);
+    y += rh;
     y += S(12);
     ctl(L"STATIC", L"Where to show it", WS_GROUP, x, y, cw, rh, IDC_TITLE2, g_font_bold);
     y += rh + S(2);
@@ -1451,6 +1508,7 @@ static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if ((id == IDC_MODE_GAMES || id == IDC_MODE_ALWAYS) && HIWORD(wp) == BN_CLICKED) apply_mode(id - IDC_MODE_GAMES);
         else if ((id == IDC_SCALE_SCREEN || id == IDC_SCALE_LINUX) && HIWORD(wp) == BN_CLICKED) apply_scale(id - IDC_SCALE_SCREEN);
         else if (id == IDC_AUTOSTART) { set_autostart(SendDlgItemMessageW(w, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED); ui_sync(); }
+        else if (id == IDC_ONE_PCT) apply_one_pct(SendDlgItemMessageW(w, IDC_ONE_PCT, BM_GETCHECK, 0, 0) == BST_CHECKED);
         else if (id == IDC_BYPASS) open_bypass();
         else if (id == IDC_EXIT) do_exit();
         else if (id == IDCANCEL) DestroyWindow(w);
@@ -1711,6 +1769,7 @@ static LRESULT CALLBACK main_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if (id == IDM_SCALE_SCREEN || id == IDM_SCALE_LINUX) apply_scale(id - IDM_SCALE_SCREEN);
         else if (id == IDM_AUTOSTART) { set_autostart(!autostart_enabled()); ui_sync(); }
         else if (id == IDM_OPEN) open_ui();
+        else if (id == IDM_ONE_PCT) apply_one_pct(!g_one_pct.load());
         else if (id == IDM_BYPASS) open_bypass();
         else if (id == IDM_EXIT) do_exit();
         return 0;
@@ -1802,6 +1861,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     }
     g_mode = reg_dword(L"Mode", MODE_GAMES) == MODE_ALWAYS ? MODE_ALWAYS : MODE_GAMES;
     g_scale = reg_dword(L"Scale", SCALE_SCREEN) == SCALE_LINUX ? SCALE_LINUX : SCALE_SCREEN;
+    g_one_pct = reg_dword(L"OnePercentLow", 0) != 0;
     load_bypass();
     write_mangohud_config();
     log_line(L"start (level %d, mode %d, %d bypassed)", g_level.load(), g_mode.load(), (int)g_bypass.size());
