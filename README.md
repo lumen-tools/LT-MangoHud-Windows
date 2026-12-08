@@ -9,6 +9,7 @@ Pick a level from 1 to 4, the same levels as the Steam Deck's performance overla
 
 - **Levels 0–4**: Off, Frame rate, Horizontal bar, Extended, Detailed
 - **Show only in games** or **Show always**
+- **Overlay size**: "Same size on every screen" (24 px at 1080p, in proportion to the screen height) or "Like Linux" (always 24 px, like MangoHud on Linux and SteamOS)
 - **Tray icon**: right-click for the menu, left-click for a small settings window
 - **Start with Windows**, without a UAC prompt (scheduled task)
 - **Bypass**: add any program (.exe) to a list, and the overlay is never shown for it, for the programs it starts (for example the emulators a launcher like RetroBat starts) or for programs in its folder. Open it with the "Bypass…" button in the settings window or in the tray menu; "Add…" picks an .exe, "Delete" removes the selected one
