@@ -100,7 +100,19 @@ class fpsMetrics {
                 for(char& c : val) {
                     c = std::toupper(static_cast<unsigned char>(c));
                 }
-                _metrics.push_back({val, 0.0f});
+                // Label from the start ("1%", "AVG"), not only after the first
+                // frames: outside games no frames arrive, and the label stayed empty.
+                std::string label = val;
+                if (val != "AVG") {
+                    try {
+                        float pct = std::stof(val) * 100;
+                        std::ostringstream stream;
+                        stream << std::fixed << std::setprecision(pct == static_cast<int>(pct) ? 0 : 1)
+                               << pct << "%";
+                        label = stream.str();
+                    } catch (const std::exception&) {}
+                }
+                _metrics.push_back({val, 0.0f, label});
             }
             return _metrics;
         }
