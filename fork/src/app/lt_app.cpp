@@ -64,13 +64,16 @@ extern float frametime;
 #define IDI_APP     101
 
 enum { MODE_GAMES = 0, MODE_ALWAYS = 1 };
+enum { SCALE_SCREEN = 0, SCALE_LINUX = 1 };
 
 enum {
     IDM_LEVEL0 = 1000, IDM_LEVEL1, IDM_LEVEL2, IDM_LEVEL3, IDM_LEVEL4,
     IDM_MODE_GAMES = 1050, IDM_MODE_ALWAYS,
+    IDM_SCALE_SCREEN = 1060, IDM_SCALE_LINUX,
     IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS,
     IDC_RADIO0 = 2000, IDC_RADIO1, IDC_RADIO2, IDC_RADIO3, IDC_RADIO4,
     IDC_MODE_GAMES = 2050, IDC_MODE_ALWAYS,
+    IDC_SCALE_SCREEN = 2060, IDC_SCALE_LINUX, IDC_TITLE3,
     IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS,
     IDC_BP_TEXT = 2200, IDC_BP_LIST, IDC_BP_ADD, IDC_BP_DELETE, IDC_BP_CLOSE,
 };
@@ -86,6 +89,10 @@ static const wchar_t* kModeNames[2] = {
     L"Show only in games",
     L"Show always",
 };
+static const wchar_t* kScaleNames[2] = {
+    L"Same size on every screen",
+    L"Like Linux (24 px on every screen)",
+};
 
 static HINSTANCE g_inst;
 static HWND g_msgwnd, g_ui, g_bp;
@@ -94,6 +101,7 @@ static UINT g_taskbar_created;
 static std::wstring g_cfg_dir;
 static std::atomic<int> g_level{2};
 static std::atomic<int> g_mode{MODE_GAMES};
+static std::atomic<int> g_scale{SCALE_SCREEN};
 static std::atomic<bool> g_quit{false};
 static DWORD g_overlay_tid = 0;
 static std::thread g_overlay_thread;
@@ -187,11 +195,12 @@ static void set_autostart(bool on)
 
 static int font_size_for_screen()
 {
-    // Steam Deck: 24 px at 800 p. Scale up on bigger screens so it stays readable.
+    // Like Linux: MangoHud's default font_size 24, in real pixels on every screen.
+    if (g_scale.load() == SCALE_LINUX) return 24;
+    // Same size on every screen: 24 px at 1080 p, in proportion to the screen height.
     int h = GetSystemMetrics(SM_CYSCREEN);
-    if (h <= 1080) return 24;
     int fs = (int)(24.0 * h / 1080.0 + 0.5);
-    return fs > 64 ? 64 : fs;
+    return fs < 12 ? 12 : fs > 64 ? 64 : fs;
 }
 
 extern bool cpu_power_supported();
@@ -898,10 +907,9 @@ static void overlay_main()
                     log_line(L"ETW: %lu events lost", lost);
                     lost_logged = lost;
                 }
-                if (update_hide_lines()) {
-                    write_mangohud_config();
+                if (update_hide_lines())
                     log_line(L"sensor fields updated");
-                }
+                write_mangohud_config();   // also follows a changed screen resolution
             }
         }
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
@@ -1290,6 +1298,8 @@ static void ui_sync()
         SendDlgItemMessageW(g_ui, IDC_RADIO0 + i, BM_SETCHECK, i == g_level.load() ? BST_CHECKED : BST_UNCHECKED, 0);
     for (int i = 0; i < 2; i++)
         SendDlgItemMessageW(g_ui, IDC_MODE_GAMES + i, BM_SETCHECK, i == g_mode.load() ? BST_CHECKED : BST_UNCHECKED, 0);
+    for (int i = 0; i < 2; i++)
+        SendDlgItemMessageW(g_ui, IDC_SCALE_SCREEN + i, BM_SETCHECK, i == g_scale.load() ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_ui, IDC_AUTOSTART, BM_SETCHECK, autostart_enabled() ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
@@ -1313,6 +1323,16 @@ static void apply_mode(int mode)
     log_line(L"mode %d", mode);
 }
 
+static void apply_scale(int scale)
+{
+    if (scale != SCALE_SCREEN && scale != SCALE_LINUX) return;
+    g_scale = scale;
+    set_reg_dword(L"Scale", scale);
+    write_mangohud_config();
+    ui_sync();
+    log_line(L"scale %d", scale);
+}
+
 static void show_menu()
 {
     HMENU m = CreatePopupMenu();
@@ -1323,6 +1343,10 @@ static void show_menu()
     for (int i = 0; i < 2; i++)
         AppendMenuW(m, MF_STRING, IDM_MODE_GAMES + i, kModeNames[i]);
     CheckMenuRadioItem(m, IDM_MODE_GAMES, IDM_MODE_ALWAYS, IDM_MODE_GAMES + g_mode.load(), MF_BYCOMMAND);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    for (int i = 0; i < 2; i++)
+        AppendMenuW(m, MF_STRING, IDM_SCALE_SCREEN + i, kScaleNames[i]);
+    CheckMenuRadioItem(m, IDM_SCALE_SCREEN, IDM_SCALE_LINUX, IDM_SCALE_SCREEN + g_scale.load(), MF_BYCOMMAND);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
     AppendMenuW(m, MF_STRING, IDM_BYPASS, L"Bypass…");
@@ -1381,6 +1405,14 @@ static void ui_create_controls(HWND w)
         y += rh;
     }
     y += S(12);
+    ctl(L"STATIC", L"Overlay size", WS_GROUP, x, y, cw, rh, IDC_TITLE3, g_font_bold);
+    y += rh + S(2);
+    for (int i = 0; i < 2; i++) {
+        ctl(L"BUTTON", kScaleNames[i], WS_TABSTOP | BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP : 0),
+            x + S(8), y, cw, rh, IDC_SCALE_SCREEN + i, g_font);
+        y += rh;
+    }
+    y += S(12);
     ctl(L"BUTTON", L"Start with Windows", WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, x, y, cw, rh, IDC_AUTOSTART, g_font);
     y += rh + S(16);
     ctl(L"BUTTON", L"Bypass…", WS_TABSTOP | BS_PUSHBUTTON, x, y, S(100), S(30), IDC_BYPASS, g_font);
@@ -1417,6 +1449,7 @@ static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         int id = LOWORD(wp);
         if (id >= IDC_RADIO0 && id <= IDC_RADIO4 && HIWORD(wp) == BN_CLICKED) apply_level(id - IDC_RADIO0);
         else if ((id == IDC_MODE_GAMES || id == IDC_MODE_ALWAYS) && HIWORD(wp) == BN_CLICKED) apply_mode(id - IDC_MODE_GAMES);
+        else if ((id == IDC_SCALE_SCREEN || id == IDC_SCALE_LINUX) && HIWORD(wp) == BN_CLICKED) apply_scale(id - IDC_SCALE_SCREEN);
         else if (id == IDC_AUTOSTART) { set_autostart(SendDlgItemMessageW(w, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED); ui_sync(); }
         else if (id == IDC_BYPASS) open_bypass();
         else if (id == IDC_EXIT) do_exit();
@@ -1675,6 +1708,7 @@ static LRESULT CALLBACK main_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         int id = LOWORD(wp);
         if (id >= IDM_LEVEL0 && id <= IDM_LEVEL4) apply_level(id - IDM_LEVEL0);
         else if (id == IDM_MODE_GAMES || id == IDM_MODE_ALWAYS) apply_mode(id - IDM_MODE_GAMES);
+        else if (id == IDM_SCALE_SCREEN || id == IDM_SCALE_LINUX) apply_scale(id - IDM_SCALE_SCREEN);
         else if (id == IDM_AUTOSTART) { set_autostart(!autostart_enabled()); ui_sync(); }
         else if (id == IDM_OPEN) open_ui();
         else if (id == IDM_BYPASS) open_bypass();
@@ -1767,6 +1801,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
         }
     }
     g_mode = reg_dword(L"Mode", MODE_GAMES) == MODE_ALWAYS ? MODE_ALWAYS : MODE_GAMES;
+    g_scale = reg_dword(L"Scale", SCALE_SCREEN) == SCALE_LINUX ? SCALE_LINUX : SCALE_SCREEN;
     load_bypass();
     write_mangohud_config();
     log_line(L"start (level %d, mode %d, %d bypassed)", g_level.load(), g_mode.load(), (int)g_bypass.size());
