@@ -5,7 +5,7 @@
 //
 // UI: tray icon (right-click menu) + small settings window with the same
 // options: overlay level 0-4, 1% low on/off (levels 2-4), show always / only in
-// games, overlay size, start with Windows,
+// games, overlay size, smooth with Lossless Scaling, start with Windows,
 // and a "Bypass" list of programs (.exe) that never get the overlay.
 
 #include <windows.h>
@@ -72,11 +72,11 @@ enum {
     IDM_LEVEL0 = 1000, IDM_LEVEL1, IDM_LEVEL2, IDM_LEVEL3, IDM_LEVEL4,
     IDM_MODE_GAMES = 1050, IDM_MODE_ALWAYS,
     IDM_SCALE_SCREEN = 1060, IDM_SCALE_LINUX,
-    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS, IDM_ONE_PCT,
+    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS, IDM_ONE_PCT, IDM_SMOOTH_LS,
     IDC_RADIO0 = 2000, IDC_RADIO1, IDC_RADIO2, IDC_RADIO3, IDC_RADIO4,
     IDC_MODE_GAMES = 2050, IDC_MODE_ALWAYS,
     IDC_SCALE_SCREEN = 2060, IDC_SCALE_LINUX, IDC_TITLE3,
-    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS, IDC_ONE_PCT,
+    IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS, IDC_ONE_PCT, IDC_SMOOTH_LS,
     IDC_BP_TEXT = 2200, IDC_BP_LIST, IDC_BP_ADD, IDC_BP_DELETE, IDC_BP_CLOSE,
 };
 
@@ -106,6 +106,8 @@ static std::atomic<int> g_mode{MODE_GAMES};
 static std::atomic<int> g_scale{SCALE_SCREEN};
 static std::atomic<bool> g_one_pct{false};   // show the 1% low in levels 2-4
 static const wchar_t* kOnePctName = L"Show 1% low (levels 2–4)";
+static std::atomic<bool> g_smooth_ls{true};  // draw on the CPU, like Live Meter
+static const wchar_t* kSmoothLsName = L"Smooth with Lossless Scaling";
 static std::atomic<bool> g_quit{false};
 static DWORD g_overlay_tid = 0;
 static std::thread g_overlay_thread;
@@ -756,8 +758,47 @@ struct overlay_gfx {
     IDCompositionVisual* visual = nullptr;
     int w = 0, h = 0;
 
+    // CPU mode ("Smooth with Lossless Scaling", like Live Meter): the HUD is drawn by WARP,
+    // Direct3D's software renderer, into a texture, copied into a bitmap and
+    // handed to Windows with UpdateLayeredWindow, the way plain GDI windows
+    // are shown. The overlay then never waits for the GPU, which is fully
+    // busy with the game and Lossless Scaling; only the compositor (DWM)
+    // puts the finished bitmap on screen.
+    bool cpu = false;
+    ID3D11Texture2D* tex = nullptr;      // render target
+    ID3D11Texture2D* staging = nullptr;  // CPU-readable copy
+    HDC mem_dc = nullptr;
+    HBITMAP dib = nullptr;
+    HGDIOBJ old_bmp = nullptr;
+    void* dib_bits = nullptr;
+
     bool create_rtv()
     {
+        if (cpu) {
+            D3D11_TEXTURE2D_DESC td = {};
+            td.Width = w; td.Height = h;
+            td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex))) return false;
+            td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, &staging))) return false;
+            BITMAPINFO bi = {};
+            bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;   // top-down, like the texture
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            dib = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &dib_bits, nullptr, 0);
+            if (!dib || !dib_bits) return false;
+            old_bmp = SelectObject(mem_dc, dib);
+            return SUCCEEDED(dev->CreateRenderTargetView(tex, nullptr, &rtv));
+        }
         ID3D11Texture2D* bb = nullptr;
         if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb)) || !bb) return false;
         HRESULT hr = dev->CreateRenderTargetView(bb, nullptr, &rtv);
@@ -765,14 +806,56 @@ struct overlay_gfx {
         return SUCCEEDED(hr);
     }
 
-    bool init(int width, int height)
+    void release_cpu_buffers()
+    {
+        if (old_bmp) { SelectObject(mem_dc, old_bmp); old_bmp = nullptr; }
+        if (dib) { DeleteObject(dib); dib = nullptr; dib_bits = nullptr; }
+        if (staging) { staging->Release(); staging = nullptr; }
+        if (tex) { tex->Release(); tex = nullptr; }
+    }
+
+    // Show the frame that was just drawn.
+    void present()
+    {
+        if (!cpu) {
+            // Never block on the display; if it has not taken the last frames
+            // yet, skip this one.
+            sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            return;
+        }
+        if (!tex || !staging || !dib_bits) return;
+        ctx->CopyResource(staging, tex);
+        D3D11_MAPPED_SUBRESOURCE ms;
+        if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &ms))) return;
+        // ImGui's blending into a cleared target gives premultiplied alpha,
+        // which is what UpdateLayeredWindow expects.
+        for (int y = 0; y < h; y++)
+            memcpy((uint8_t*)dib_bits + (size_t)y * w * 4, (const uint8_t*)ms.pData + (size_t)y * ms.RowPitch, (size_t)w * 4);
+        ctx->Unmap(staging, 0);
+        GdiFlush();
+        SIZE size = { w, h };
+        POINT src = { 0, 0 };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(hwnd, nullptr, nullptr, &size, mem_dc, &src, 0, &bf, ULW_ALPHA);
+    }
+
+    bool init(int width, int height, bool cpu_mode)
     {
         w = width; h = height;
+        cpu = cpu_mode;
         hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW |
-                               WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                               WS_EX_NOACTIVATE | (cpu ? 0 : WS_EX_NOREDIRECTIONBITMAP),
                                OVL_CLASS, L"LT MangoHud Windows Overlay", WS_POPUP,
                                0, 0, w, h, nullptr, nullptr, g_inst, nullptr);
         if (!hwnd) return false;
+        if (cpu) {
+            HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                           nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+            if (FAILED(hr)) { log_line(L"WARP device failed 0x%08lx", (unsigned long)hr); return false; }
+            mem_dc = CreateCompatibleDC(nullptr);
+            if (!mem_dc) return false;
+            return create_rtv();
+        }
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         // Keep the overlay out of screenshots/recordings of the desktop? No: leave it visible
         // so it behaves like the SteamOS overlay in captures.
@@ -838,6 +921,16 @@ struct overlay_gfx {
         if (rtv) { rtv->Release(); rtv = nullptr; }
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
         ctx->Flush();
+        if (cpu) {
+            release_cpu_buffers();
+            w = width; h = height;
+            if (!create_rtv()) {
+                // Try again with the next frame.
+                if (rtv) { rtv->Release(); rtv = nullptr; }
+                release_cpu_buffers();
+            }
+            return;
+        }
         // On failure keep w/h unchanged so the next frame tries again.
         if (FAILED(sc->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) return;
         w = width; h = height;
@@ -847,6 +940,8 @@ struct overlay_gfx {
     void shutdown()
     {
         if (rtv) rtv->Release();
+        release_cpu_buffers();
+        if (mem_dc) DeleteDC(mem_dc);
         if (visual) visual->Release();
         if (target) target->Release();
         if (dcomp) dcomp->Release();
@@ -888,7 +983,7 @@ static void overlay_main()
 
     overlay_gfx gfx;
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    if (!gfx.init(sw, sh)) {
+    if (!gfx.init(sw, sh, false)) {
         log_line(L"overlay init failed");
         gfx.shutdown();
         lt_etw::stop();
@@ -909,6 +1004,7 @@ static void overlay_main()
 
     bool visible = false;
     HWND ls_wnd = nullptr;   // Lossless Scaling's window while it scales the game
+    bool cpu_failed = false; // WARP could not be used: stay on the GPU
     int ow = 0, oh = 0;   // overlay window size: only the HUD's area, not the whole game
     RECT cur = {};
     target_t tgt;
@@ -960,7 +1056,7 @@ static void overlay_main()
         if (now - last_pick >= 250) {
             last_pick = now;
             tgt = pick_target(gfx.hwnd);
-            // While Lossless Scaling scales the game, hide the overlay from
+            // Drawn on the GPU: while Lossless Scaling scales the game, hide the overlay from
             // screen capture (like Lossless Scaling does with its own window).
             // Otherwise its "DXGI" capture would take every overlay update as
             // a new game frame: wrong base frame rate and uneven pacing.
@@ -968,11 +1064,37 @@ static void overlay_main()
             HWND ls = (tgt.show && !tgt.desktop) ? find_ls_window(tgt.rect) : nullptr;
             if (ls != ls_wnd) {
                 ls_wnd = ls;
-                BOOL ok = SetWindowDisplayAffinity(gfx.hwnd, ls ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
+                BOOL ok = SetWindowDisplayAffinity(gfx.hwnd, (ls && !gfx.cpu) ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
                 log_line(L"Lossless Scaling %ls (capture exclusion %ls)", ls ? L"scaling" : L"not scaling",
                          ok ? L"ok" : L"failed");
                 last_topmost = 0;
             }
+        }
+
+        // "Smooth with Lossless Scaling": draw on the CPU (see overlay_gfx),
+        // like Live Meter. Switching recreates the overlay window.
+        bool want_cpu = g_smooth_ls.load() && !cpu_failed;
+        if (want_cpu != gfx.cpu) {
+            ImGui_ImplDX11_Shutdown();
+            gfx.shutdown();
+            int iw = ow > 0 ? ow : sw, ih = oh > 0 ? oh : sh;
+            if (!gfx.init(iw, ih, want_cpu)) {
+                gfx.shutdown();
+                if (want_cpu) {
+                    log_line(L"drawing on the CPU failed, back to the GPU");
+                    cpu_failed = true;
+                }
+                if (!gfx.init(iw, ih, false)) {
+                    log_line(L"overlay init failed");
+                    gfx.shutdown();
+                    break;
+                }
+            } else {
+                log_line(L"overlay drawn on the %ls", gfx.cpu ? L"CPU" : L"GPU");
+            }
+            ImGui_ImplDX11_Init(gfx.dev, gfx.ctx);
+            SetWindowDisplayAffinity(gfx.hwnd, (ls_wnd && !gfx.cpu) ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
+            visible = false;   // show and place the new window below
         }
 
         bool want = tgt.show && g_level.load() > 0;
@@ -1106,9 +1228,7 @@ static void overlay_main()
         gfx.ctx->OMSetRenderTargets(1, &gfx.rtv, nullptr);
         gfx.ctx->ClearRenderTargetView(gfx.rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        // Never block on the display; if it has not taken the last frames
-        // yet, skip this one.
-        gfx.sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        gfx.present();
 
         {
             DEVMODEW dm = { };
@@ -1127,9 +1247,11 @@ static void overlay_main()
             }
             LARGE_INTEGER t;
             QueryPerformanceCounter(&t);
-            // While Lossless Scaling scales, Windows' compositor is the bottleneck:
-            // fewer overlay frames leave it more room and cause fewer stalls.
-            DWORD rate = ls_wnd ? std::min<DWORD>(hz, 30) : hz;
+            // Drawn on the GPU ("Smooth with Lossless Scaling" off) while
+            // Lossless Scaling scales, the overlay stalls behind the busy GPU:
+            // fewer frames there mean fewer stalls. Drawn on the CPU it keeps
+            // the full refresh rate.
+            DWORD rate = (ls_wnd && !gfx.cpu) ? std::min<DWORD>(hz, 30) : hz;
             next_frame.QuadPart += qf.QuadPart / rate;
             if (next_frame.QuadPart < t.QuadPart) next_frame = t;   // fell behind: don't catch up
             LONGLONG wait_100ns = (next_frame.QuadPart - t.QuadPart) * 10000000 / qf.QuadPart;
@@ -1146,7 +1268,7 @@ static void overlay_main()
     }
 
     if (frame_timer) CloseHandle(frame_timer);
-    ImGui_ImplDX11_Shutdown();
+    if (gfx.dev) ImGui_ImplDX11_Shutdown();
     ImPlot::DestroyContext();
     ImGui::DestroyContext();
     gfx.shutdown();
@@ -1346,6 +1468,7 @@ static void ui_sync()
         SendDlgItemMessageW(g_ui, IDC_SCALE_SCREEN + i, BM_SETCHECK, i == g_scale.load() ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_ui, IDC_AUTOSTART, BM_SETCHECK, autostart_enabled() ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_ui, IDC_ONE_PCT, BM_SETCHECK, g_one_pct.load() ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(g_ui, IDC_SMOOTH_LS, BM_SETCHECK, g_smooth_ls.load() ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 static void apply_level(int level)
@@ -1366,6 +1489,14 @@ static void apply_one_pct(bool on)
     write_mangohud_config();
     ui_sync();
     log_line(L"1%% low %ls", on ? L"on" : L"off");
+}
+
+static void apply_smooth_ls(bool on)
+{
+    g_smooth_ls = on;
+    set_reg_dword(L"SmoothLosslessScaling", on ? 1 : 0);
+    ui_sync();
+    log_line(L"smooth with Lossless Scaling %ls", on ? L"on" : L"off");
 }
 
 static void apply_mode(int mode)
@@ -1403,6 +1534,8 @@ static void show_menu()
     for (int i = 0; i < 2; i++)
         AppendMenuW(m, MF_STRING, IDM_SCALE_SCREEN + i, kScaleNames[i]);
     CheckMenuRadioItem(m, IDM_SCALE_SCREEN, IDM_SCALE_LINUX, IDM_SCALE_SCREEN + g_scale.load(), MF_BYCOMMAND);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_smooth_ls.load() ? MF_CHECKED : 0), IDM_SMOOTH_LS, kSmoothLsName);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
     AppendMenuW(m, MF_STRING, IDM_BYPASS, L"Bypass…");
@@ -1472,6 +1605,8 @@ static void ui_create_controls(HWND w)
         y += rh;
     }
     y += S(12);
+    ctl(L"BUTTON", kSmoothLsName, WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, x, y, cw, rh, IDC_SMOOTH_LS, g_font);
+    y += rh;
     ctl(L"BUTTON", L"Start with Windows", WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, x, y, cw, rh, IDC_AUTOSTART, g_font);
     y += rh + S(16);
     ctl(L"BUTTON", L"Bypass…", WS_TABSTOP | BS_PUSHBUTTON, x, y, S(100), S(30), IDC_BYPASS, g_font);
@@ -1511,6 +1646,7 @@ static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if ((id == IDC_SCALE_SCREEN || id == IDC_SCALE_LINUX) && HIWORD(wp) == BN_CLICKED) apply_scale(id - IDC_SCALE_SCREEN);
         else if (id == IDC_AUTOSTART) { set_autostart(SendDlgItemMessageW(w, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED); ui_sync(); }
         else if (id == IDC_ONE_PCT) apply_one_pct(SendDlgItemMessageW(w, IDC_ONE_PCT, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        else if (id == IDC_SMOOTH_LS) apply_smooth_ls(SendDlgItemMessageW(w, IDC_SMOOTH_LS, BM_GETCHECK, 0, 0) == BST_CHECKED);
         else if (id == IDC_BYPASS) open_bypass();
         else if (id == IDC_EXIT) do_exit();
         else if (id == IDCANCEL) DestroyWindow(w);
@@ -1772,6 +1908,7 @@ static LRESULT CALLBACK main_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if (id == IDM_AUTOSTART) { set_autostart(!autostart_enabled()); ui_sync(); }
         else if (id == IDM_OPEN) open_ui();
         else if (id == IDM_ONE_PCT) apply_one_pct(!g_one_pct.load());
+        else if (id == IDM_SMOOTH_LS) apply_smooth_ls(!g_smooth_ls.load());
         else if (id == IDM_BYPASS) open_bypass();
         else if (id == IDM_EXIT) do_exit();
         return 0;
@@ -1864,6 +2001,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     g_mode = reg_dword(L"Mode", MODE_GAMES) == MODE_ALWAYS ? MODE_ALWAYS : MODE_GAMES;
     g_scale = reg_dword(L"Scale", SCALE_SCREEN) == SCALE_LINUX ? SCALE_LINUX : SCALE_SCREEN;
     g_one_pct = reg_dword(L"OnePercentLow", 0) != 0;
+    g_smooth_ls = reg_dword(L"SmoothLosslessScaling", 1) != 0;
     load_bypass();
     write_mangohud_config();
     log_line(L"start (level %d, mode %d, %d bypassed)", g_level.load(), g_mode.load(), (int)g_bypass.size());

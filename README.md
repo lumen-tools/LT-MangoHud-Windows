@@ -11,6 +11,7 @@ Pick a level from 1 to 4, the same levels as the Steam Deck's performance overla
 - **Show 1% low (levels 2–4)**: adds the 1% low frame rate to levels 2, 3 and 4, right after the frame rate, the same way the Decky plugin [MangoHud 1% Low](https://github.com/lumen-tools/MangoHud-1-Percent-Low) does on SteamOS. Useful for choosing a frame-rate limit: set it at or just below the 1% low. To make room for it, level 2 then leaves out the CPU and GPU power, and level 4 the debug frame-time graph and "Display Hz" The value covers the last 10,000 frames and starts over when you switch to another game
 - **Show only in games** or **Show always**
 - **Overlay size**: "Same size on every screen" (24 px at 1080p, in proportion to the screen height) or "Like Linux" (always 24 px, like MangoHud on Linux and SteamOS)
+- **Smooth with Lossless Scaling** (on by default): the overlay is drawn on the CPU instead of the GPU. This fixes the stutters and short freezes of the overlay while [Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/) scales a game: the GPU is fully busy then, and an overlay drawn there has to wait for it. Drawn on the CPU, it runs smoothly at the full refresh rate
 - **Tray icon**: right-click for the menu, left-click for a small settings window
 - **Start with Windows**, without a UAC prompt (scheduled task)
 - **Bypass**: add any program (.exe) to a list, and the overlay is never shown for it, for the programs it starts (for example the emulators a launcher like RetroBat starts) or for programs in its folder. Open it with the "Bypass…" button in the settings window or in the tray menu; "Add…" picks an .exe, "Delete" removes the selected one
@@ -40,7 +41,7 @@ When reporting a problem, please attach `%APPDATA%\MangoHud\app.log` and a scree
 
 - Games in **true exclusive fullscreen** cover the overlay. Borderless or windowed fullscreen works.
 - Outside of games (with "Show always"), the FPS counter shows 0.
-- **Lossless Scaling**: use the capture API **WGC**. The game runs normally, but while Lossless Scaling scales, the overlay itself can stutter or freeze for a moment, because Windows (DWM) is under heavy load then. Avoid **DXGI**: it captures the whole screen, so every overlay update counts as a new frame, and Lossless Scaling shows a wrong base frame rate and paces frames unevenly.
+- **Lossless Scaling**: use the capture API **WGC** and leave **Smooth with Lossless Scaling** on. Turned off, the overlay is drawn on the GPU and can stutter or freeze for a moment while Lossless Scaling scales; it then updates at 30 fps to stutter less and is hidden from screen capture. Avoid **DXGI**: it captures the whole screen, so every overlay update counts as a new frame, and Lossless Scaling shows a wrong base frame rate and paces frames unevenly.
 
 ## Build
 
