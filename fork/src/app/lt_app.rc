@@ -2,8 +2,8 @@
 101 ICON "app.ico"
 1 RT_MANIFEST "app.manifest"
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,8,0,0
+PRODUCTVERSION 1,8,0,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -11,9 +11,9 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "LT MangoHud Windows"
       VALUE "FileDescription", "LT MangoHud Windows"
-      VALUE "FileVersion", "1.1.0"
+      VALUE "FileVersion", "1.8.0"
       VALUE "ProductName", "LT MangoHud Windows"
-      VALUE "ProductVersion", "1.1.0"
+      VALUE "ProductVersion", "1.8.0"
       VALUE "LegalCopyright", "MIT (based on MangoHud)"
     END
   END

@@ -158,21 +158,47 @@ configure_file(input : 'mangohud.json.in',
 # LT MangoHud Windows: tray app + click-through overlay window (no injection)
 windows_mod = import('windows')
 lt_res = windows_mod.compile_resources('app/lt_app.rc', include_directories: include_directories('app'))
+# Frame tracking: PresentMon's PresentData library (MIT, app/presentmon) and
+# the code that uses it. C++20, built with a few MinGW-w64 additions
+# (app/presentmon/mingw_compat.h).
+lt_presentmon = static_library(
+  'lt_presentmon',
+  files(
+    'app/lt_etw.cpp',
+    'app/presentmon/PresentData/Debug.cpp',
+    'app/presentmon/PresentData/GpuTrace.cpp',
+    'app/presentmon/PresentData/InterPresentActivity.cpp',
+    'app/presentmon/PresentData/NvidiaTraceConsumer.cpp',
+    'app/presentmon/PresentData/PresentMonTraceConsumer.cpp',
+    'app/presentmon/PresentData/PresentMonTraceSession.cpp',
+    'app/presentmon/PresentData/TraceConsumer.cpp',
+    'app/presentmon/PresentData/TraceLogging.cpp',
+    'app/presentmon/mingw_compat.cpp',
+    'app/presentmon/IntelPresentMon/CommonUtilities/Hash.cpp',
+    'app/presentmon/IntelPresentMon/CommonUtilities/Qpc.cpp',
+  ),
+  cpp_args : ['-include', meson.current_source_dir() / 'app/presentmon/mingw_compat.h',
+              '-DNDEBUG', '-DWIN32_LEAN_AND_MEAN', '-D_WIN32_WINNT=0x0A00', '-DNTDDI_VERSION=0x0A000000',
+              '-DUNICODE', '-D_UNICODE', '-w'],
+  override_options : ['cpp_std=c++20', 'warning_level=0'],
+  include_directories : include_directories('app'),
+)
+
 lt_app = executable(
   'LTMangoHudWindows',
-  files('app/lt_app.cpp', 'app/lt_etw.cpp'),
+  files('app/lt_app.cpp'),
   lt_res,
   cpp_args : [pre_args, vulkan_wsi_args, '-municode', '-DUNICODE', '-D_UNICODE'],
   link_args : link_args + ['-municode'],
   win_subsystem : 'windows',
-  link_with : mangohud_static_lib,
+  link_with : [mangohud_static_lib, lt_presentmon],
   dependencies : [
     mangohud_version_dep, vulkan_wsi_deps, dearimgui_dep, spdlog_dep, dep_dl, dep_rt, dep_pthread,
     dep_vulkan_headers, dep_vulkan_utility_libraries, windows_deps, implot_dep,
     dep_d3d11, dep_d3d12, dep_dxgi, dep_psapi, dep_iphlpapi,
     cc.find_library('dcomp'), cc.find_library('dwmapi'), cc.find_library('advapi32'),
     cc.find_library('comctl32'), cc.find_library('comdlg32'), cc.find_library('shell32'), cc.find_library('ole32'),
-    cc.find_library('uuid'), cc.find_library('tdh', required: false)],
+    cc.find_library('uuid'), cc.find_library('tdh')],
   include_directories : [inc_common],
   install : true,
 )

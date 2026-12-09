@@ -3,11 +3,15 @@
 A SteamOS-style performance overlay for Windows, built on [MangoHud-Windows](https://github.com/Leclowndu93150/MangoHud-Windows) by Leclowndu93150, the Windows port of [MangoHud](https://github.com/flightlessmango/MangoHud).
 Pick a level from 1 to 4, the same levels as the Steam Deck's performance overlay, and the overlay appears on top of your games.
 
-**It does not inject anything into games.** The overlay is a separate, transparent, click-through window. Frame rates come from Windows performance events (ETW), the same source [PresentMon](https://github.com/GameTechDev/PresentMon) uses.
+**It does not inject anything into games.** The overlay is a separate, transparent, click-through window. Frame rates come from Windows performance events (ETW), measured with [PresentMon](https://github.com/GameTechDev/PresentMon)'s library.
 
 ## Features
 
 - **Levels 0–4**: Off, Frame rate, Horizontal bar, Extended, Detailed
+- **Frame rate like on SteamOS**: counts the frames that reach the screen, as MangoHud does on SteamOS (there gamescope reports the frames it shows)
+  - The frame rate and the 1% low come from the same frames, calculated as MangoHud does: frames divided by time, every 0.5 seconds
+  - With Lossless Scaling: the frames of Lossless Scaling's window, generated frames included, as on SteamOS
+  - Where Windows gives no display information for a game, the frames the game presents are counted instead
 - **Show 1% low (levels 2–4)**: adds the 1% low frame rate to levels 2, 3 and 4, right after the frame rate, the same way the Decky plugin [MangoHud 1% Low](https://github.com/lumen-tools/MangoHud-1-Percent-Low) does on SteamOS. Useful for choosing a frame-rate limit: set it at or just below the 1% low. To make room for it, level 2 then leaves out the CPU and GPU power, and level 4 the debug frame-time graph and "Display Hz" The value covers the last 10,000 frames and starts over when you switch to another game
 - **Show only in games** or **Show always**
 - **Overlay size**: "Same size on every screen" (24 px at 1080p, in proportion to the screen height) or "Like Linux" (always 24 px, like MangoHud on Linux and SteamOS)
@@ -58,6 +62,7 @@ Cross-compiled on Ubuntu 24.04 with MinGW-w64, Meson and NSIS:
 The result is `installer/LT MangoHud Windows Setup.exe`.
 
 - `fork/` contains MangoHud-Windows with the changes for this program. The app itself is in `fork/src/app/`.
+- `fork/src/app/presentmon/` contains PresentMon's PresentData library with small additions for MinGW-w64 (`mingw_compat.h`, `mingw_compat.cpp` and minimal stand-ins for PresentMon's logging and utility headers).
 - `installer/` contains the NSIS script and installer files.
 - The Intel Graphics Control Library header is downloaded during the build, because its license does not allow storing it here.
 
@@ -65,7 +70,7 @@ The result is `installer/LT MangoHud Windows Setup.exe`.
 
 - **[MangoHud-Windows](https://github.com/Leclowndu93150/MangoHud-Windows)** by Leclowndu93150. This project is built on its Windows port of MangoHud, which provides the Windows sensor code (CPU, RAM, GPU via NVML/ADL/DXGI) and the rendering. `fork/` is based on commit [`5259255`](https://github.com/Leclowndu93150/MangoHud-Windows/commit/52592550824ae11d5c68a6826f07db5f60220d23).
 - **[MangoHud](https://github.com/flightlessmango/MangoHud)** by flightlessmango and contributors. It provides the original overlay, its layout and the performance levels.
-- **[PresentMon](https://github.com/GameTechDev/PresentMon)**. Its documented ETW events were the reference for the frame-rate measurement.
+- **[PresentMon](https://github.com/GameTechDev/PresentMon)** by Intel and contributors. Its PresentData library (version 2.6.1, MIT, in `fork/src/app/presentmon/`) measures when frames reach the screen.
 - **[PawnIO](https://github.com/namazso/PawnIO)** by namazso, for the optional CPU temperature.
 
 ## License
