@@ -1060,17 +1060,15 @@ static void overlay_main()
         if (now - last_pick >= 250) {
             last_pick = now;
             tgt = pick_target(gfx.hwnd);
-            // While Lossless Scaling scales the game, hide the overlay from
-            // screen capture (like Lossless Scaling does with its own window),
-            // whether it is drawn on the GPU or on the CPU. It stays visible
-            // on screen. Otherwise "DXGI" capture would take every overlay
-            // update as a new game frame: wrong base frame rate and uneven
-            // pacing. "WGC" captures only the game window and is not affected
-            // either way. Only then, so screenshots and recordings still show it.
+            // Drawn on the GPU: while Lossless Scaling scales the game, hide the overlay from
+            // screen capture (like Lossless Scaling does with its own window).
+            // Otherwise its "DXGI" capture would take every overlay update as
+            // a new game frame: wrong base frame rate and uneven pacing.
+            // Only then, so screenshots and recordings still show it.
             HWND ls = (tgt.show && !tgt.desktop) ? find_ls_window(tgt.rect) : nullptr;
             if (ls != ls_wnd) {
                 ls_wnd = ls;
-                BOOL ok = SetWindowDisplayAffinity(gfx.hwnd, ls ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
+                BOOL ok = SetWindowDisplayAffinity(gfx.hwnd, (ls && !gfx.cpu) ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
                 log_line(L"Lossless Scaling %ls (capture exclusion %ls)", ls ? L"scaling" : L"not scaling",
                          ok ? L"ok" : L"failed");
                 last_topmost = 0;
@@ -1099,7 +1097,7 @@ static void overlay_main()
                 log_line(L"overlay drawn on the %ls", gfx.cpu ? L"CPU" : L"GPU");
             }
             ImGui_ImplDX11_Init(gfx.dev, gfx.ctx);
-            SetWindowDisplayAffinity(gfx.hwnd, ls_wnd ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
+            SetWindowDisplayAffinity(gfx.hwnd, (ls_wnd && !gfx.cpu) ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
             visible = false;   // show and place the new window below
         }
 
