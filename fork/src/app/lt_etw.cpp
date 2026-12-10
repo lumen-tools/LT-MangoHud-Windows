@@ -1,178 +1,176 @@
+// System-wide frame tracking via ETW (no injection into games), built on
+// PresentMon's PresentData library (app/presentmon, MIT).
+//
+// Like MangoHud on SteamOS, the frame rate counts the frames that reach the
+// screen: gamescope reports the frames it shows, PresentMon works out from
+// Windows' display events when each frame was shown. Where Windows does not
+// tell (no display information for a program), the presents are counted
+// instead, as before.
 #include "lt_etw.h"
 #include <evntrace.h>
-#include <evntcons.h>
 #include <thread>
 #include <atomic>
 #include <mutex>
 #include <deque>
+#include <memory>
 #include <unordered_map>
+#include <vector>
 
-// Microsoft-Windows-DXGI      {CA11C036-0102-4A2D-A6AD-F03CFED5D3C9}  Present_Start = 42
-// Microsoft-Windows-D3D9      {783ACA0A-790E-4D7F-8451-AA850511C6B9}  Present_Start = 1
-// Microsoft-Windows-DxgKrnl   {802EC45A-1E99-4B83-9920-87C98277BA9D}  Present_Info  = 184
-static const GUID kDXGI    = { 0xCA11C036, 0x0102, 0x4A2D, { 0xA6, 0xAD, 0xF0, 0x3C, 0xFE, 0xD5, 0xD3, 0xC9 } };
-static const GUID kD3D9    = { 0x783ACA0A, 0x790E, 0x4D7F, { 0x84, 0x51, 0xAA, 0x85, 0x05, 0x11, 0xC6, 0xB9 } };
-static const GUID kDxgKrnl = { 0x802EC45A, 0x1E99, 0x4B83, { 0x99, 0x20, 0x87, 0xC9, 0x82, 0x77, 0xBA, 0x9D } };
+#include "presentmon/PresentData/PresentMonTraceConsumer.hpp"
+#include "presentmon/PresentData/PresentMonTraceSession.hpp"
 
 static const wchar_t* kSession = L"LTMangoHudWindowsTrace";
 
 namespace {
-enum source { SRC_RUNTIME = 0, SRC_KERNEL = 1 };
+struct chain_t {
+    uint64_t last_screen = 0;           // QPC of the last frame shown on screen
+    uint64_t last_present = 0;          // QPC of the last present
+    std::deque<uint64_t> shown;         // ns between frames shown, waiting to be drained
+    std::deque<uint64_t> presented;     // ns between presents, waiting to be drained
+    std::deque<ULONGLONG> shown_ticks;  // when frames were shown (ms) during the last second
+    std::deque<ULONGLONG> present_ticks;
+    ULONGLONG last_tick = 0;
+};
 
 struct proc_t {
-    int64_t   last_qpc[2] = { 0, 0 };
-    ULONGLONG last_tick[2] = { 0, 0 };
-    std::deque<ULONGLONG> ticks;         // present times (ms) of the last second
-    std::deque<uint64_t>  frametimes;    // ns, waiting to be drained
+    std::unordered_map<uint64_t, chain_t> chains;   // by swap chain
+    std::deque<ULONGLONG> ticks;                    // presents (ms) during the last second
+    ULONGLONG last_tick = 0;
 };
 
 std::mutex g_mtx;
 std::unordered_map<DWORD, proc_t> g_procs;
-TRACEHANDLE g_session = 0;
-TRACEHANDLE g_trace = INVALID_PROCESSTRACE_HANDLE;
+std::unique_ptr<PMTraceConsumer> g_consumer;
+std::unique_ptr<PMTraceSession> g_pm;
 std::thread g_thread;
-std::thread g_flush_thread;
+std::thread g_pump_thread;
 std::atomic<bool> g_running{false};
-LARGE_INTEGER g_freq;
-} // namespace
+double g_ns_per_tick = 0;
 
-static void WINAPI on_event(PEVENT_RECORD ev)
+void trim(std::deque<ULONGLONG>& d, ULONGLONG now)
 {
-    const EVENT_HEADER& h = ev->EventHeader;
-    int src;
-    if (IsEqualGUID(h.ProviderId, kDXGI) && h.EventDescriptor.Id == 42) src = SRC_RUNTIME;
-    else if (IsEqualGUID(h.ProviderId, kD3D9) && h.EventDescriptor.Id == 1) src = SRC_RUNTIME;
-    else if (IsEqualGUID(h.ProviderId, kDxgKrnl) && h.EventDescriptor.Id == 184) src = SRC_KERNEL;
-    else return;
+    while (!d.empty() && now - d.front() > 1000) d.pop_front();
+}
 
-    DWORD pid = h.ProcessId;
-    int64_t qpc = h.TimeStamp.QuadPart;
-    ULONGLONG now = GetTickCount64();
+void push(std::deque<uint64_t>& d, uint64_t ft)
+{
+    d.push_back(ft);
+    if (d.size() > 2000) d.pop_front();
+}
 
-    std::lock_guard<std::mutex> lk(g_mtx);
-    proc_t& p = g_procs[pid];
-    p.last_tick[src] = now;
-    // A DXGI/D3D9 app also produces kernel events: count each frame once by
-    // preferring the runtime event when it is present.
-    if (src == SRC_KERNEL && now - p.last_tick[SRC_RUNTIME] < 2000) {
-        p.last_qpc[src] = qpc;
-        return;
+uint64_t to_ns(uint64_t from, uint64_t to)
+{
+    return (uint64_t)((double)(to - from) * g_ns_per_tick);
+}
+
+// One completed present from PresentData: record its frame times.
+void add_present(const PresentEvent& p, ULONGLONG now)
+{
+    if (p.IsLost || p.PresentStartTime == 0) return;
+    proc_t& pr = g_procs[p.ProcessId];
+    pr.last_tick = now;
+    pr.ticks.push_back(now);
+    trim(pr.ticks, now);
+
+    chain_t& c = pr.chains[p.SwapChainAddress];
+    c.last_tick = now;
+    if (p.PresentStartTime > c.last_present) {
+        if (c.last_present) {
+            uint64_t ft = to_ns(c.last_present, p.PresentStartTime);
+            if (ft < 5000000000ull) push(c.presented, ft);
+        }
+        c.last_present = p.PresentStartTime;
+        c.present_ticks.push_back(now);
     }
-    if (p.last_qpc[src] && qpc > p.last_qpc[src]) {
-        uint64_t ft = (uint64_t)((double)(qpc - p.last_qpc[src]) * 1e9 / (double)g_freq.QuadPart);
-        if (ft < 5000000000ull) {
-            p.frametimes.push_back(ft);
-            if (p.frametimes.size() > 2000) p.frametimes.pop_front();
+    trim(c.present_ticks, now);
+
+    // Every time the frame was shown (more than once with frame generation
+    // in the driver): the time since the previous frame on screen, as
+    // PresentMon's MsBetweenDisplayChange.
+    if (p.FinalState == PresentResult::Presented) {
+        for (const auto& d : p.Displayed) {
+            uint64_t t = d.second;
+            if (t <= c.last_screen) continue;
+            if (c.last_screen) {
+                uint64_t ft = to_ns(c.last_screen, t);
+                if (ft < 5000000000ull) push(c.shown, ft);
+            }
+            c.last_screen = t;
+            c.shown_ticks.push_back(now);
         }
     }
-    p.last_qpc[src] = qpc;
-    p.ticks.push_back(now);
-    while (!p.ticks.empty() && now - p.ticks.front() > 1000) p.ticks.pop_front();
+    trim(c.shown_ticks, now);
 }
 
-static void trace_thread()
+void pump()
 {
-    lt_reserve_crash_stack();
-    EVENT_TRACE_LOGFILEW lf = {};
-    lf.LoggerName = (LPWSTR)kSession;
-    lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
-    lf.EventRecordCallback = on_event;
-    g_trace = OpenTraceW(&lf);
-    if (g_trace == INVALID_PROCESSTRACE_HANDLE) return;
-    ProcessTrace(&g_trace, 1, nullptr, nullptr);
-    CloseTrace(g_trace);
-    g_trace = INVALID_PROCESSTRACE_HANDLE;
+    std::vector<std::shared_ptr<PresentEvent>> presents;
+    std::vector<ProcessEvent> processes;
+    g_consumer->DequeuePresentEvents(presents);
+    g_consumer->DequeueProcessEvents(processes);   // not used; keeps the queue empty
+    if (presents.empty()) return;
+    ULONGLONG now = GetTickCount64();
+    std::lock_guard<std::mutex> lk(g_mtx);
+    for (const auto& p : presents)
+        if (p) add_present(*p, now);
 }
-
-static EVENT_TRACE_PROPERTIES* make_props(std::vector<char>& buf)
-{
-    buf.assign(sizeof(EVENT_TRACE_PROPERTIES) + 512, 0);
-    auto* p = (EVENT_TRACE_PROPERTIES*)buf.data();
-    p->Wnode.BufferSize = (ULONG)buf.size();
-    p->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-    p->Wnode.ClientContext = 1; // QPC timestamps
-    p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-    p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-    // The flush thread delivers events quickly, so buffers can be larger.
-    // Small buffers (4 KB x 8) overflowed while Lossless Scaling was
-    // scaling a game: many more GPU events, events got lost and the overlay
-    // froze for seconds.
-    p->BufferSize = 64;      // KB
-    p->MinimumBuffers = 16;
-    p->MaximumBuffers = 128;
-    p->FlushTimer = 1;       // seconds (the minimum); we flush more often ourselves
-    return p;
-}
-
-// Only the one event we use from each provider: everything else would only
-// fill the buffers. Falls back to no filter where Windows refuses it.
-struct event_id_filter {
-    BOOLEAN FilterIn;
-    UCHAR   Reserved;
-    USHORT  Count;
-    USHORT  Events[1];
-};
-
-static ULONG enable_provider(const GUID* guid, ULONGLONG keywords, USHORT event_id)
-{
-    event_id_filter f = {};
-    f.FilterIn = TRUE;
-    f.Count = 1;
-    f.Events[0] = event_id;
-    EVENT_FILTER_DESCRIPTOR d = {};
-    d.Ptr = (ULONGLONG)(ULONG_PTR)&f;
-    d.Size = sizeof(f);
-    d.Type = 0x80000200;   // EVENT_FILTER_TYPE_EVENT_ID
-    ENABLE_TRACE_PARAMETERS tp = {};
-    tp.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
-    tp.EnableFilterDesc = &d;
-    tp.FilterDescCount = 1;
-    ULONG r = EnableTraceEx2(g_session, guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                             TRACE_LEVEL_INFORMATION, keywords, 0, 0, &tp);
-    if (r != ERROR_SUCCESS)
-        r = EnableTraceEx2(g_session, guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                           TRACE_LEVEL_INFORMATION, keywords, 0, 0, nullptr);
-    return r;
-}
+} // namespace
 
 namespace lt_etw {
 
 unsigned long events_lost()
 {
-    if (!g_running) return 0;
-    std::vector<char> buf;
-    EVENT_TRACE_PROPERTIES* p = make_props(buf);
-    if (ControlTraceW(g_session, nullptr, p, EVENT_TRACE_CONTROL_QUERY) != ERROR_SUCCESS) return 0;
-    return p->EventsLost + p->RealTimeBuffersLost;
+    if (!g_running || !g_pm) return 0;
+    EtwStatus st = {};
+    if (!g_pm->QueryEtwStatus(&st)) return 0;
+    return st.mEtwEventsLost + st.mEtwBuffersLost;
 }
 
 start_result start()
 {
     if (g_running) return start_result::ok;
-    QueryPerformanceFrequency(&g_freq);
-    std::vector<char> buf;
-    ControlTraceW(0, kSession, make_props(buf), EVENT_TRACE_CONTROL_STOP); // stale session
-    ULONG st = StartTraceW(&g_session, kSession, make_props(buf));
-    if (st == ERROR_ACCESS_DENIED) return start_result::access_denied;
-    if (st != ERROR_SUCCESS) return start_result::failed;
+    StopNamedTraceSession(kSession);   // stale session of an earlier run
 
-    ULONG a = enable_provider(&kDxgKrnl, 0x8000001 /* Base | Present */, 184);
-    ULONG b = enable_provider(&kDXGI, 0, 42);
-    ULONG c = enable_provider(&kD3D9, 0, 1);
-    if (a != ERROR_SUCCESS && b != ERROR_SUCCESS && c != ERROR_SUCCESS) {
-        ControlTraceW(g_session, nullptr, make_props(buf), EVENT_TRACE_CONTROL_STOP);
-        g_session = 0;
-        return (a == ERROR_ACCESS_DENIED) ? start_result::access_denied : start_result::failed;
+    g_consumer = std::make_unique<PMTraceConsumer>();
+    g_consumer->mTrackDisplay = true;
+    g_pm = std::make_unique<PMTraceSession>();
+    g_pm->mPMConsumer = g_consumer.get();
+    ULONG st = g_pm->Start(nullptr, kSession);
+    if (st == ERROR_ALREADY_EXISTS) {
+        StopNamedTraceSession(kSession);
+        st = g_pm->Start(nullptr, kSession);
     }
+    if (st != ERROR_SUCCESS) {
+        g_pm.reset();
+        g_consumer.reset();
+        return st == ERROR_ACCESS_DENIED ? start_result::access_denied : start_result::failed;
+    }
+    g_ns_per_tick = 1e9 / (double)g_pm->mTimestampFrequency.QuadPart;
     g_running = true;
-    g_thread = std::thread(trace_thread);
-    // ETW delivers real-time events in batches (about once per second), which
-    // makes the frame-time graph jump. Flush every few ms for a smooth graph.
-    g_flush_thread = std::thread([] {
+
+    TRACEHANDLE th = g_pm->mTraceHandle;
+    g_thread = std::thread([th] {
         lt_reserve_crash_stack();
-        std::vector<char> b;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        TRACEHANDLE h = th;
+        ProcessTrace(&h, 1, nullptr, nullptr);
+    });
+
+    // ETW delivers real-time events in batches (about once per second), which
+    // makes the frame-time graph jump. Flush every few ms and hand the
+    // finished presents over right away.
+    g_pump_thread = std::thread([] {
+        lt_reserve_crash_stack();
         while (g_running) {
-            ControlTraceW(g_session, nullptr, make_props(b), EVENT_TRACE_CONTROL_FLUSH);
+            TRACEHANDLE s = g_pm->mSessionHandle;
+            if (s) {
+                std::vector<char> buf(sizeof(EVENT_TRACE_PROPERTIES) + 1024, 0);
+                auto* p = (EVENT_TRACE_PROPERTIES*)buf.data();
+                p->Wnode.BufferSize = (ULONG)buf.size();
+                p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+                ControlTraceW(s, nullptr, p, EVENT_TRACE_CONTROL_FLUSH);
+            }
+            pump();
             Sleep(8);
         }
     });
@@ -183,11 +181,11 @@ void stop()
 {
     if (!g_running) return;
     g_running = false;
-    if (g_flush_thread.joinable()) g_flush_thread.join();
-    std::vector<char> buf;
-    ControlTraceW(g_session, nullptr, make_props(buf), EVENT_TRACE_CONTROL_STOP);
+    if (g_pump_thread.joinable()) g_pump_thread.join();
+    g_pm->Stop();
     if (g_thread.joinable()) g_thread.join();
-    g_session = 0;
+    g_pm.reset();
+    g_consumer.reset();
 }
 
 int presents_last_second(DWORD pid)
@@ -195,27 +193,54 @@ int presents_last_second(DWORD pid)
     std::lock_guard<std::mutex> lk(g_mtx);
     auto it = g_procs.find(pid);
     if (it == g_procs.end()) return 0;
-    ULONGLONG now = GetTickCount64();
-    auto& t = it->second.ticks;
-    while (!t.empty() && now - t.front() > 1000) t.pop_front();
-    return (int)t.size();
+    trim(it->second.ticks, GetTickCount64());
+    return (int)it->second.ticks.size();
 }
 
-std::vector<uint64_t> drain(DWORD pid)
+std::vector<uint64_t> drain(DWORD pid, bool* shown)
 {
     std::lock_guard<std::mutex> lk(g_mtx);
     std::vector<uint64_t> out;
+    if (shown) *shown = false;
     ULONGLONG now = GetTickCount64();
     for (auto it = g_procs.begin(); it != g_procs.end(); ) {
         proc_t& p = it->second;
         if (it->first == pid) {
-            out.assign(p.frametimes.begin(), p.frametimes.end());
-            p.frametimes.clear();
+            // A program can have several swap chains (launcher, video, game):
+            // use the one that shows the most frames, as gamescope shows one
+            // window. Without display information: the one presenting most.
+            chain_t* best = nullptr;
+            size_t best_n = 0;
+            bool best_shown = false;
+            for (auto& kv : p.chains) {
+                chain_t& c = kv.second;
+                trim(c.shown_ticks, now);
+                trim(c.present_ticks, now);
+                if (c.shown_ticks.size() > best_n || (!best_shown && !c.shown_ticks.empty())) {
+                    best = &c; best_n = c.shown_ticks.size(); best_shown = true;
+                } else if (!best_shown && c.present_ticks.size() > best_n) {
+                    best = &c; best_n = c.present_ticks.size();
+                }
+            }
+            if (best) {
+                std::deque<uint64_t>& src = best_shown ? best->shown : best->presented;
+                out.assign(src.begin(), src.end());
+                if (shown) *shown = best_shown;
+            }
+            for (auto& kv : p.chains) {
+                kv.second.shown.clear();
+                kv.second.presented.clear();
+            }
         } else {
-            while (p.frametimes.size() > 8) p.frametimes.pop_front();
+            for (auto& kv : p.chains) {
+                while (kv.second.shown.size() > 8) kv.second.shown.pop_front();
+                while (kv.second.presented.size() > 8) kv.second.presented.pop_front();
+            }
         }
-        // forget processes that stopped presenting a while ago
-        if (now - p.last_tick[0] > 30000 && now - p.last_tick[1] > 30000 && it->first != pid)
+        // forget swap chains and processes that stopped presenting a while ago
+        for (auto c = p.chains.begin(); c != p.chains.end(); )
+            c = (now - c->second.last_tick > 30000) ? p.chains.erase(c) : std::next(c);
+        if (now - p.last_tick > 30000 && it->first != pid)
             it = g_procs.erase(it);
         else
             ++it;

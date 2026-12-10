@@ -1011,6 +1011,10 @@ static void overlay_main()
     ULONGLONG last_pick = 0, last_topmost = 0, last_frame = 0, last_hw = 0, last_tick = GetTickCount64();
     DWORD last_pid = 0;
     bool new_target = false;
+    int last_shown = -1;          // logged frame source: 1 shown, 0 presents
+    uint64_t fps_win_ns = 0;      // frame rate window: time and frames so far
+    uint32_t fps_win_frames = 0;
+    double fps_from_frames = 0;
     ULONGLONG last_desktop_draw = 0;
     LARGE_INTEGER qf, q0, q1;
     QueryPerformanceFrequency(&qf);
@@ -1056,15 +1060,17 @@ static void overlay_main()
         if (now - last_pick >= 250) {
             last_pick = now;
             tgt = pick_target(gfx.hwnd);
-            // Drawn on the GPU: while Lossless Scaling scales the game, hide the overlay from
-            // screen capture (like Lossless Scaling does with its own window).
-            // Otherwise its "DXGI" capture would take every overlay update as
-            // a new game frame: wrong base frame rate and uneven pacing.
-            // Only then, so screenshots and recordings still show it.
+            // While Lossless Scaling scales the game, hide the overlay from
+            // screen capture (like Lossless Scaling does with its own window),
+            // whether it is drawn on the GPU or on the CPU. It stays visible
+            // on screen. Otherwise "DXGI" capture would take every overlay
+            // update as a new game frame: wrong base frame rate and uneven
+            // pacing. "WGC" captures only the game window and is not affected
+            // either way. Only then, so screenshots and recordings still show it.
             HWND ls = (tgt.show && !tgt.desktop) ? find_ls_window(tgt.rect) : nullptr;
             if (ls != ls_wnd) {
                 ls_wnd = ls;
-                BOOL ok = SetWindowDisplayAffinity(gfx.hwnd, (ls && !gfx.cpu) ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
+                BOOL ok = SetWindowDisplayAffinity(gfx.hwnd, ls ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
                 log_line(L"Lossless Scaling %ls (capture exclusion %ls)", ls ? L"scaling" : L"not scaling",
                          ok ? L"ok" : L"failed");
                 last_topmost = 0;
@@ -1093,7 +1099,7 @@ static void overlay_main()
                 log_line(L"overlay drawn on the %ls", gfx.cpu ? L"CPU" : L"GPU");
             }
             ImGui_ImplDX11_Init(gfx.dev, gfx.ctx);
-            SetWindowDisplayAffinity(gfx.hwnd, (ls_wnd && !gfx.cpu) ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
+            SetWindowDisplayAffinity(gfx.hwnd, ls_wnd ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
             visible = false;   // show and place the new window below
         }
 
@@ -1101,6 +1107,11 @@ static void overlay_main()
         if (!want) {
             if (visible) { ShowWindow(gfx.hwnd, SW_HIDE); visible = false; }
             if (tgt.pid) lt_etw::drain(tgt.pid);
+            if (ls_wnd) {
+                DWORD ls_pid = 0;
+                GetWindowThreadProcessId(ls_wnd, &ls_pid);
+                if (ls_pid) lt_etw::drain(ls_pid);
+            }
             Sleep(100);
             continue;
         }
@@ -1129,13 +1140,27 @@ static void overlay_main()
             continue;
         }
 
-        // Feed the game's real frame times into MangoHud.
-        DWORD key = tgt.desktop ? 0xFFFFFFFF : tgt.pid;
+        // Feed the frames that reach the screen into MangoHud, like gamescope
+        // does on SteamOS. While Lossless Scaling scales the game, those are
+        // the frames of Lossless Scaling's window, generated frames included
+        // (on SteamOS, Lossless Scaling runs inside the game, so gamescope
+        // counts them as the game's frames).
+        DWORD src_pid = tgt.pid;
+        if (ls_wnd && !tgt.desktop) {
+            DWORD ls_pid = 0;
+            GetWindowThreadProcessId(ls_wnd, &ls_pid);
+            if (ls_pid) src_pid = ls_pid;
+        }
+        DWORD key = tgt.desktop ? 0xFFFFFFFF : src_pid;
         if (key != last_pid) {
             last_pid = key;
             sw_stats.last_present_time = 0;
             sw_stats.n_frames_since_update = 0;
             sw_stats.last_fps_update = os_time_get_nano();
+            fps_win_ns = 0;
+            fps_win_frames = 0;
+            fps_from_frames = 0;
+            last_shown = -1;
             new_target = true;
         }
         {
@@ -1147,18 +1172,41 @@ static void overlay_main()
                 if (fpsmetrics) fpsmetrics->clear();
             }
             std::vector<uint64_t> frames;
+            bool shown = false;
             if (tgt.desktop)
                 last_desktop_draw = now;
             else
-                frames = lt_etw::drain(tgt.pid);
-            for (uint64_t ft : frames)
+                frames = lt_etw::drain(src_pid, &shown);
+            if (!frames.empty() && (int)shown != last_shown) {
+                last_shown = shown;
+                log_line(L"frame rate from %ls (pid %lu)", shown ? L"frames shown on screen" : L"presents",
+                         (unsigned long)src_pid);
+            }
+            for (uint64_t ft : frames) {
                 update_hud_info_with_frametime(sw_stats, params, vendor, ft);
+                // The frame rate as MangoHud computes it (frames / time, every
+                // fps_sampling_period), but over the frames' own times: ETW
+                // hands frames over in batches, and the time they are read
+                // would make the value jump by a frame or two.
+                fps_win_ns += ft;
+                fps_win_frames++;
+                if (fps_win_ns >= params.fps_sampling_period) {
+                    fps_from_frames = 1e9 * fps_win_frames / (double)fps_win_ns;
+                    fps_win_ns = 0;
+                    fps_win_frames = 0;
+                }
+            }
+            if (fps_from_frames > 0 && !frames.empty())
+                sw_stats.fps = fps_from_frames;
             if (!frames.empty()) {
                 last_frame = now;
             } else {
                 if (now - last_frame > 1000) {
                     sw_stats.fps = 0;
                     fps = 0;
+                    fps_win_ns = 0;
+                    fps_win_frames = 0;
+                    fps_from_frames = 0;
                 }
                 // Only while no frames arrive: otherwise MangoHud's own
                 // updater thread does this, and both at once corrupted memory.

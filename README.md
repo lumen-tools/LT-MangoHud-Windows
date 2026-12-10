@@ -3,11 +3,15 @@
 A SteamOS-style performance overlay for Windows, built on [MangoHud-Windows](https://github.com/Leclowndu93150/MangoHud-Windows) by Leclowndu93150, the Windows port of [MangoHud](https://github.com/flightlessmango/MangoHud).
 Pick a level from 1 to 4, the same levels as the Steam Deck's performance overlay, and the overlay appears on top of your games.
 
-**It does not inject anything into games.** The overlay is a separate, transparent, click-through window. Frame rates come from Windows performance events (ETW), the same source [PresentMon](https://github.com/GameTechDev/PresentMon) uses.
+**It does not inject anything into games.** The overlay is a separate, transparent, click-through window. Frame rates come from Windows performance events (ETW), measured with [PresentMon](https://github.com/GameTechDev/PresentMon)'s library.
 
 ## Features
 
 - **Levels 0–4**: Off, Frame rate, Horizontal bar, Extended, Detailed
+- **Frame rate like on SteamOS**: counts the frames that reach the screen, as MangoHud does on SteamOS (there gamescope reports the frames it shows)
+  - The frame rate and the 1% low come from the same frames, calculated as MangoHud does: frames divided by time, every 0.5 seconds
+  - With Lossless Scaling: the frames of Lossless Scaling's window, generated frames included, as on SteamOS
+  - Where Windows gives no display information for a game, the frames the game presents are counted instead
 - **Show 1% low (levels 2–4)**: adds the 1% low frame rate to levels 2, 3 and 4, right after the frame rate, the same way the Decky plugin [MangoHud 1% Low](https://github.com/lumen-tools/MangoHud-1-Percent-Low) does on SteamOS. Useful for choosing a frame-rate limit: set it at or just below the 1% low. To make room for it, level 2 then leaves out the CPU and GPU power, and level 4 the debug frame-time graph and "Display Hz" The value covers the last 10,000 frames and starts over when you switch to another game
 - **Show only in games** or **Show always**
 - **Overlay size**: "Same size on every screen" (24 px at 1080p, in proportion to the screen height) or "Like Linux" (always 24 px, like MangoHud on Linux and SteamOS)
@@ -15,7 +19,8 @@ Pick a level from 1 to 4, the same levels as the Steam Deck's performance overla
   - What it does: the HUD is drawn by WARP, the software renderer built into Windows, and handed to Windows like the picture of an ordinary window. It never waits for the GPU
   - Why: while [Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/) scales a game, the GPUs are fully busy with the game, the scaling and Windows' compositor. An overlay drawn on a GPU has to wait for its turn, so it stuttered or froze for a moment. Drawn on the CPU, it runs smoothly at the full refresh rate
   - Works on every Windows 10/11 PC (desktop, laptop, handheld), as WARP is part of Windows. It costs a little CPU time, more with a larger overlay (higher level) and a higher refresh rate; on handhelds this can cost a little battery
-  - Turned off, the overlay is drawn on the GPU that drives the screen, as in version 1.6.0: while Lossless Scaling scales, it then updates at 30 fps and is hidden from screen capture. If drawing on the CPU cannot be started, the overlay switches to the GPU by itself
+  - Turned off, the overlay is drawn on the GPU that drives the screen, as in version 1.6.0: while Lossless Scaling scales, it then updates at 30 fps. If drawing on the CPU cannot be started, the overlay switches to the GPU by itself
+- **Works with both capture APIs of Lossless Scaling**: while Lossless Scaling scales, the overlay is hidden from screen capture, whichever way it is drawn. It stays visible on screen, but Lossless Scaling's "DXGI" capture no longer sees it, so overlay updates no longer count as game frames. "WGC" captures only the game window and was never affected. Screenshots and recordings don't show the overlay while Lossless Scaling scales
 - **Tray icon**: right-click for the menu, left-click for a small settings window
 - **Start with Windows**, without a UAC prompt (scheduled task)
 - **Bypass**: add any program (.exe) to a list, and the overlay is never shown for it, for the programs it starts (for example the emulators a launcher like RetroBat starts) or for programs in its folder. Open it with the "Bypass…" button in the settings window or in the tray menu; "Add…" picks an .exe, "Delete" removes the selected one
@@ -45,7 +50,8 @@ When reporting a problem, please attach `%APPDATA%\MangoHud\app.log` and a scree
 
 - Games in **true exclusive fullscreen** cover the overlay. Borderless or windowed fullscreen works.
 - Outside of games (with "Show always"), the FPS counter shows 0.
-- **Lossless Scaling**: use the capture API **WGC**. The option **Smooth with Lossless Scaling** (on by default) fixes the stutters and short freezes of the overlay while Lossless Scaling scales: the overlay then runs smoothly. Only with the option turned off can the overlay stutter or freeze for a moment, because the GPUs are fully busy then. Avoid **DXGI**: it captures the whole screen, so every overlay update counts as a new frame, and Lossless Scaling shows a wrong base frame rate and paces frames unevenly.
+- **Lossless Scaling**: the overlay works with both capture APIs, **WGC** and **DXGI**. The option **Smooth with Lossless Scaling** (on by default) fixes the stutters and short freezes of the overlay while Lossless Scaling scales: the overlay then runs smoothly. Only with the option turned off can the overlay stutter or freeze for a moment, because the GPUs are fully busy then. DXGI captures the whole screen, so anything else that changes on screen (other overlays, notifications) still counts as a new frame for Lossless Scaling; the LT overlay itself is hidden from capture while Lossless Scaling scales.
+- **Lossless Scaling on laptops with NVIDIA Optimus** (screen connected to the integrated GPU): scaling a window can stutter, because every frame is copied between the two GPUs. Frame generation without scaling is not affected. Switching the laptop to dGPU mode (MUX switch) avoids it. This is a limitation of Optimus, not of this program.
 
 ## Build
 
@@ -58,6 +64,7 @@ Cross-compiled on Ubuntu 24.04 with MinGW-w64, Meson and NSIS:
 The result is `installer/LT MangoHud Windows Setup.exe`.
 
 - `fork/` contains MangoHud-Windows with the changes for this program. The app itself is in `fork/src/app/`.
+- `fork/src/app/presentmon/` contains PresentMon's PresentData library with small additions for MinGW-w64 (`mingw_compat.h`, `mingw_compat.cpp` and minimal stand-ins for PresentMon's logging and utility headers).
 - `installer/` contains the NSIS script and installer files.
 - The Intel Graphics Control Library header is downloaded during the build, because its license does not allow storing it here.
 
@@ -65,7 +72,7 @@ The result is `installer/LT MangoHud Windows Setup.exe`.
 
 - **[MangoHud-Windows](https://github.com/Leclowndu93150/MangoHud-Windows)** by Leclowndu93150. This project is built on its Windows port of MangoHud, which provides the Windows sensor code (CPU, RAM, GPU via NVML/ADL/DXGI) and the rendering. `fork/` is based on commit [`5259255`](https://github.com/Leclowndu93150/MangoHud-Windows/commit/52592550824ae11d5c68a6826f07db5f60220d23).
 - **[MangoHud](https://github.com/flightlessmango/MangoHud)** by flightlessmango and contributors. It provides the original overlay, its layout and the performance levels.
-- **[PresentMon](https://github.com/GameTechDev/PresentMon)**. Its documented ETW events were the reference for the frame-rate measurement.
+- **[PresentMon](https://github.com/GameTechDev/PresentMon)** by Intel and contributors. Its PresentData library (version 2.6.1, MIT, in `fork/src/app/presentmon/`) measures when frames reach the screen.
 - **[PawnIO](https://github.com/namazso/PawnIO)** by namazso, for the optional CPU temperature.
 
 ## License
