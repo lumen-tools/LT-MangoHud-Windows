@@ -1686,38 +1686,67 @@ static void show_menu()
     DestroyMenu(m);
 }
 
-// The shortcut field: click it and press the new keys. It shows the shortcut
-// as "Ctrl+Alt+M". A shortcut needs Ctrl or Alt (plain keys and Shift+key
-// clash with games); Backspace or Delete alone remove it.
-static WNDPROC g_key_edit_proc;
-static LRESULT CALLBACK key_edit_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+// The shortcut button: click it, then press the new keys. While it waits
+// ("Press keys..."), the shortcut does nothing, so pressing it does not
+// reset. Esc or clicking elsewhere cancels; Backspace or Delete removes the
+// shortcut. A shortcut needs Ctrl or Alt: plain keys and Shift+key clash
+// with games. It is shown as "Ctrl+Alt+M".
+static WNDPROC g_key_btn_proc;
+static bool g_key_rec = false;
+
+static void key_rec_start(HWND btn)
 {
-    switch (msg) {
-    case WM_GETDLGCODE:
-        return DLGC_WANTALLKEYS;
-    case WM_KEYDOWN:
-    case WM_SYSKEYDOWN: {
-        BYTE vk = (BYTE)wp;
-        bool ctrl = GetKeyState(VK_CONTROL) < 0, alt = GetKeyState(VK_MENU) < 0, shift = GetKeyState(VK_SHIFT) < 0;
-        if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN)
-            return 0;   // wait for the key that goes with them
-        if (!ctrl && !alt) {
-            if (vk == VK_TAB) { SetFocus(GetNextDlgTabItem(GetParent(w), w, shift)); return 0; }
-            if ((vk == VK_BACK || vk == VK_DELETE) && !shift) set_reset_key(0);
-            else MessageBeep(MB_OK);
+    g_key_rec = true;
+    UnregisterHotKey(g_msgwnd, HOTKEY_RESET);
+    SetWindowTextW(btn, L"Press keys…");
+    SetFocus(btn);
+}
+
+// apply: use hk; otherwise keep the old shortcut.
+static void key_rec_stop(bool apply, WORD hk)
+{
+    if (!g_key_rec) return;
+    g_key_rec = false;
+    if (apply && hk != g_reset_key)
+        set_reset_key(hk);            // registers the new one, or keeps the old
+    else
+        register_reset_key(g_reset_key);
+    if (g_ui) SetDlgItemTextW(g_ui, IDC_RESET_KEY, hotkey_text(g_reset_key).c_str());
+}
+
+static LRESULT CALLBACK key_btn_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (g_key_rec) {
+        switch (msg) {
+        case WM_GETDLGCODE:
+            return DLGC_WANTALLKEYS;
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN: {
+            BYTE vk = (BYTE)wp;
+            bool ctrl = GetKeyState(VK_CONTROL) < 0, alt = GetKeyState(VK_MENU) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+            if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN)
+                return 0;   // wait for the key that goes with them
+            if (!ctrl && !alt) {
+                if (vk == VK_ESCAPE) key_rec_stop(false, 0);
+                else if ((vk == VK_BACK || vk == VK_DELETE) && !shift) key_rec_stop(true, 0);
+                else MessageBeep(MB_OK);
+                return 0;
+            }
+            BYTE mods = (ctrl ? HOTKEYF_CONTROL : 0) | (alt ? HOTKEYF_ALT : 0) | (shift ? HOTKEYF_SHIFT : 0);
+            key_rec_stop(true, MAKEWORD(vk, mods));
             return 0;
         }
-        BYTE mods = (ctrl ? HOTKEYF_CONTROL : 0) | (alt ? HOTKEYF_ALT : 0) | (shift ? HOTKEYF_SHIFT : 0);
-        set_reset_key(MAKEWORD(vk, mods));
-        return 0;
+        case WM_CHAR:
+        case WM_SYSCHAR:
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+            return 0;
+        case WM_KILLFOCUS:
+            key_rec_stop(false, 0);
+            break;
+        }
     }
-    case WM_CHAR:
-    case WM_SYSCHAR:
-    case WM_KEYUP:
-    case WM_SYSKEYUP:
-        return 0;
-    }
-    return CallWindowProcW(g_key_edit_proc, w, msg, wp, lp);
+    return CallWindowProcW(g_key_btn_proc, w, msg, wp, lp);
 }
 
 static UINT window_dpi(HWND w)
@@ -1761,10 +1790,10 @@ static void ui_create_controls(HWND w)
         // "Reset 1% low: [Ctrl + Alt + M] [Reset]"
         int lw = S(88), bw = S(64), kx = x + S(8) + lw, kw = cw - S(8) - lw - bw - S(6);
         ctl(L"STATIC", L"Reset 1% low:", SS_CENTERIMAGE, x + S(8), y, lw, S(24), IDC_RESET_LABEL, g_font);
-        ctl(L"EDIT", hotkey_text(g_reset_key).c_str(), WS_TABSTOP | WS_BORDER | ES_READONLY | ES_CENTER | ES_AUTOHSCROLL,
-            kx, y + S(2), kw, S(22), IDC_RESET_KEY, g_font);
+        ctl(L"BUTTON", hotkey_text(g_reset_key).c_str(), WS_TABSTOP | BS_PUSHBUTTON,
+            kx, y, kw, S(24), IDC_RESET_KEY, g_font);
         HWND hk = GetDlgItem(w, IDC_RESET_KEY);
-        g_key_edit_proc = (WNDPROC)SetWindowLongPtrW(hk, GWLP_WNDPROC, (LONG_PTR)key_edit_proc);
+        g_key_btn_proc = (WNDPROC)SetWindowLongPtrW(hk, GWLP_WNDPROC, (LONG_PTR)key_btn_proc);
         ctl(L"BUTTON", L"Reset", WS_TABSTOP | BS_PUSHBUTTON, kx + kw + S(6), y, bw, S(24), IDC_RESET_PCT, g_font);
         y += S(24);
     }
@@ -1827,6 +1856,7 @@ static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if (id == IDC_AUTOSTART) { set_autostart(SendDlgItemMessageW(w, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED); ui_sync(); }
         else if (id == IDC_ONE_PCT) apply_one_pct(SendDlgItemMessageW(w, IDC_ONE_PCT, BM_GETCHECK, 0, 0) == BST_CHECKED);
         else if (id == IDC_RESET_PCT) reset_one_pct();
+        else if (id == IDC_RESET_KEY && HIWORD(wp) == BN_CLICKED && !g_key_rec) key_rec_start((HWND)lp);
         else if (id == IDC_SMOOTH_LS) apply_smooth_ls(SendDlgItemMessageW(w, IDC_SMOOTH_LS, BM_GETCHECK, 0, 0) == BST_CHECKED);
         else if (id == IDC_BYPASS) open_bypass();
         else if (id == IDC_EXIT) do_exit();
@@ -1837,6 +1867,7 @@ static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         DestroyWindow(w);   // closing the window keeps the app running in the tray
         return 0;
     case WM_DESTROY:
+        key_rec_stop(false, 0);   // window closed while waiting for keys
         g_ui = nullptr;
         return 0;
     }
