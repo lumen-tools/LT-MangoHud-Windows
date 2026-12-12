@@ -49,8 +49,7 @@ When reporting a problem, please attach `%APPDATA%\MangoHud\app.log` and a scree
 
 - Games in **true exclusive fullscreen** cover the overlay. Borderless or windowed fullscreen works.
 - Outside of games (with "Show always"), the FPS counter shows 0.
-- **Lossless Scaling**: use the capture API **WGC**. The option **Smooth with Lossless Scaling** (on by default) fixes the stutters and short freezes of the overlay while Lossless Scaling scales: the overlay then runs smoothly. Only with the option turned off can the overlay stutter or freeze for a moment, because the GPUs are fully busy then. Avoid **DXGI**: it captures the whole screen, so every overlay update counts as a new frame, and Lossless Scaling shows a wrong base frame rate and paces frames unevenly.
-- **Lossless Scaling on laptops with NVIDIA Optimus** (screen connected to the integrated GPU): scaling a window can stutter, because every frame is copied between the two GPUs. Frame generation without scaling is not affected. Switching the laptop to dGPU mode (MUX switch) avoids it. This is a limitation of Optimus, not of this program.
+- **Lossless Scaling**: use the capture API **WGC**. The option **Smooth with Lossless Scaling** (on by default) fixes the stutters and short freezes of the overlay while Lossless Scaling scales: the overlay then runs smoothly. Only with the option turned off can the overlay stutter or freeze for a moment, because the GPUs are fully busy then. **DXGI** does not work properly with this overlay: it captures the whole screen and counts every time Windows redraws the screen as a new frame, so every overlay update counts as a game frame. Lossless Scaling then shows a wrong base frame rate and paces frames unevenly. Hiding the overlay from screen capture does not help, as Windows still redraws the screen for each overlay update.
 
 ## Build
 
