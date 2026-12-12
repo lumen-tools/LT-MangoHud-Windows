@@ -1557,20 +1557,45 @@ static void apply_smooth_ls(bool on)
     log_line(L"smooth with Lossless Scaling %ls", on ? L"on" : L"off");
 }
 
-// "Ctrl+Alt+M" for a shortcut in the hotkey control's format.
+// The name of a key as written in the app: "M", "F9", "Space", "Num 5"...
+// Always English, never in capitals, whatever language Windows uses.
+static std::wstring key_name(BYTE vk)
+{
+    wchar_t b[32];
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) { b[0] = vk; b[1] = 0; return b; }
+    if (vk >= VK_F1 && vk <= VK_F24) { swprintf(b, 32, L"F%d", vk - VK_F1 + 1); return b; }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) { swprintf(b, 32, L"Num %d", vk - VK_NUMPAD0); return b; }
+    switch (vk) {
+    case VK_SPACE: return L"Space";      case VK_RETURN: return L"Enter";
+    case VK_TAB: return L"Tab";          case VK_ESCAPE: return L"Esc";
+    case VK_BACK: return L"Backspace";   case VK_INSERT: return L"Insert";
+    case VK_DELETE: return L"Delete";    case VK_HOME: return L"Home";
+    case VK_END: return L"End";          case VK_PRIOR: return L"PageUp";
+    case VK_NEXT: return L"PageDown";    case VK_LEFT: return L"Left";
+    case VK_RIGHT: return L"Right";      case VK_UP: return L"Up";
+    case VK_DOWN: return L"Down";        case VK_PAUSE: return L"Pause";
+    case VK_SNAPSHOT: return L"PrintScreen"; case VK_SCROLL: return L"ScrollLock";
+    case VK_MULTIPLY: return L"Num *";   case VK_ADD: return L"Num +";
+    case VK_SUBTRACT: return L"Num -";   case VK_DIVIDE: return L"Num /";
+    case VK_DECIMAL: return L"Num .";
+    }
+    // Punctuation keys: the character printed on the key.
+    UINT ch = MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0x7fffffff;
+    if (ch > ' ') { b[0] = (wchar_t)towlower((wint_t)ch); b[1] = 0; return b; }
+    swprintf(b, 32, L"Key %u", vk);
+    return b;
+}
+
+// "Ctrl+Alt+M" for a shortcut (LOBYTE: virtual key, HIBYTE: HOTKEYF_* modifiers).
 static std::wstring hotkey_text(WORD hk)
 {
-    if (!hk) return L"none";
+    if (!hk) return L"None";
     std::wstring t;
-    BYTE mods = HIBYTE(hk), vk = LOBYTE(hk);
+    BYTE mods = HIBYTE(hk);
     if (mods & HOTKEYF_CONTROL) t += L"Ctrl+";
     if (mods & HOTKEYF_ALT) t += L"Alt+";
     if (mods & HOTKEYF_SHIFT) t += L"Shift+";
-    LONG sc = (LONG)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16;
-    if (mods & HOTKEYF_EXT) sc |= 1 << 24;
-    wchar_t name[64] = L"";
-    if (!GetKeyNameTextW(sc, name, 64)) swprintf(name, 64, L"Key %u", vk);
-    return t + name;
+    return t + key_name(LOBYTE(hk));
 }
 
 static bool register_reset_key(WORD hk)
@@ -1592,17 +1617,17 @@ static void reset_one_pct()
 
 static void set_reset_key(WORD hk)
 {
-    if (hk && !LOBYTE(hk)) return;   // only modifiers so far: still typing
     if (hk == g_reset_key) return;
     if (!register_reset_key(hk)) {
         register_reset_key(g_reset_key);   // keep the old one
-        if (g_ui) SendDlgItemMessageW(g_ui, IDC_RESET_KEY, HKM_SETHOTKEY, g_reset_key, 0);
+        if (g_ui) SetDlgItemTextW(g_ui, IDC_RESET_KEY, hotkey_text(g_reset_key).c_str());
         MessageBoxW(g_ui, (hotkey_text(hk) + L" is already used by another program. Choose another shortcut.").c_str(),
                     APP_NAME, MB_ICONWARNING);
         return;
     }
     g_reset_key = hk;
     set_reg_dword(L"ResetHotkey", hk);
+    if (g_ui) SetDlgItemTextW(g_ui, IDC_RESET_KEY, hotkey_text(hk).c_str());
     log_line(L"reset shortcut %ls", hotkey_text(hk).c_str());
 }
 
@@ -1661,6 +1686,40 @@ static void show_menu()
     DestroyMenu(m);
 }
 
+// The shortcut field: click it and press the new keys. It shows the shortcut
+// as "Ctrl+Alt+M". A shortcut needs Ctrl or Alt (plain keys and Shift+key
+// clash with games); Backspace or Delete alone remove it.
+static WNDPROC g_key_edit_proc;
+static LRESULT CALLBACK key_edit_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_GETDLGCODE:
+        return DLGC_WANTALLKEYS;
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+        BYTE vk = (BYTE)wp;
+        bool ctrl = GetKeyState(VK_CONTROL) < 0, alt = GetKeyState(VK_MENU) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+        if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN)
+            return 0;   // wait for the key that goes with them
+        if (!ctrl && !alt) {
+            if (vk == VK_TAB) { SetFocus(GetNextDlgTabItem(GetParent(w), w, shift)); return 0; }
+            if ((vk == VK_BACK || vk == VK_DELETE) && !shift) set_reset_key(0);
+            else MessageBeep(MB_OK);
+            return 0;
+        }
+        BYTE mods = (ctrl ? HOTKEYF_CONTROL : 0) | (alt ? HOTKEYF_ALT : 0) | (shift ? HOTKEYF_SHIFT : 0);
+        set_reset_key(MAKEWORD(vk, mods));
+        return 0;
+    }
+    case WM_CHAR:
+    case WM_SYSCHAR:
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+        return 0;
+    }
+    return CallWindowProcW(g_key_edit_proc, w, msg, wp, lp);
+}
+
 static UINT window_dpi(HWND w)
 {
     typedef UINT (WINAPI *GetDpiForWindow_t)(HWND);
@@ -1702,11 +1761,10 @@ static void ui_create_controls(HWND w)
         // "Reset 1% low: [Ctrl + Alt + M] [Reset]"
         int lw = S(88), bw = S(64), kx = x + S(8) + lw, kw = cw - S(8) - lw - bw - S(6);
         ctl(L"STATIC", L"Reset 1% low:", SS_CENTERIMAGE, x + S(8), y, lw, S(24), IDC_RESET_LABEL, g_font);
-        ctl(HOTKEY_CLASSW, L"", WS_TABSTOP | WS_BORDER, kx, y, kw, S(24), IDC_RESET_KEY, g_font);
+        ctl(L"EDIT", hotkey_text(g_reset_key).c_str(), WS_TABSTOP | WS_BORDER | ES_READONLY | ES_CENTER | ES_AUTOHSCROLL,
+            kx, y + S(2), kw, S(22), IDC_RESET_KEY, g_font);
         HWND hk = GetDlgItem(w, IDC_RESET_KEY);
-        // A shortcut needs Ctrl or Alt: plain keys and Shift+key clash with games.
-        SendMessageW(hk, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, HOTKEYF_CONTROL | HOTKEYF_ALT);
-        SendMessageW(hk, HKM_SETHOTKEY, g_reset_key, 0);
+        g_key_edit_proc = (WNDPROC)SetWindowLongPtrW(hk, GWLP_WNDPROC, (LONG_PTR)key_edit_proc);
         ctl(L"BUTTON", L"Reset", WS_TABSTOP | BS_PUSHBUTTON, kx + kw + S(6), y, bw, S(24), IDC_RESET_PCT, g_font);
         y += S(24);
     }
@@ -1768,8 +1826,6 @@ static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if ((id == IDC_SCALE_SCREEN || id == IDC_SCALE_LINUX) && HIWORD(wp) == BN_CLICKED) apply_scale(id - IDC_SCALE_SCREEN);
         else if (id == IDC_AUTOSTART) { set_autostart(SendDlgItemMessageW(w, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED); ui_sync(); }
         else if (id == IDC_ONE_PCT) apply_one_pct(SendDlgItemMessageW(w, IDC_ONE_PCT, BM_GETCHECK, 0, 0) == BST_CHECKED);
-        else if (id == IDC_RESET_KEY && HIWORD(wp) == EN_CHANGE)
-            set_reset_key((WORD)SendDlgItemMessageW(w, IDC_RESET_KEY, HKM_GETHOTKEY, 0, 0));
         else if (id == IDC_RESET_PCT) reset_one_pct();
         else if (id == IDC_SMOOTH_LS) apply_smooth_ls(SendDlgItemMessageW(w, IDC_SMOOTH_LS, BM_GETCHECK, 0, 0) == BST_CHECKED);
         else if (id == IDC_BYPASS) open_bypass();
@@ -2137,7 +2193,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     log_line(L"start (level %d, mode %d, %d bypassed)", g_level.load(), g_mode.load(), (int)g_bypass.size());
     lt_log_hook = nvml_log_hook;
 
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_HOTKEY_CLASS };
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
 
     HICON big = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
