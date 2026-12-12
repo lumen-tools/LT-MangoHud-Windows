@@ -62,6 +62,7 @@ extern float frametime;
 #define WM_TRAY     (WM_APP + 1)
 #define WM_APP_EXIT (WM_APP + 2)   // sent by "--quit" (uninstaller)
 #define WM_APP_ETW  (WM_APP + 3)   // overlay thread reports ETW status
+#define WM_APP_KEYREC (WM_APP + 4) // a key pressed for the reset shortcut
 #define ID_TRAY     1
 #define IDI_APP     101
 
@@ -1686,20 +1687,50 @@ static void show_menu()
     DestroyMenu(m);
 }
 
-// The shortcut button: click it, then press the new keys. While it waits
-// ("Press keys..."), the shortcut does nothing, so pressing it does not
-// reset. Esc or clicking elsewhere cancels; Backspace or Delete removes the
-// shortcut. A shortcut needs Ctrl or Alt: plain keys and Shift+key clash
-// with games. It is shown as "Ctrl+Alt+M".
+// The shortcut button: click it ("Press keys..."), then press the new key or
+// keys. While it waits, every key press goes to it, wherever the keyboard
+// focus is, and the shortcut does nothing (no reset). Esc cancels,
+// Backspace removes the shortcut, clicking elsewhere cancels.
 static WNDPROC g_key_btn_proc;
 static bool g_key_rec = false;
+static HHOOK g_key_hook;
+
+static bool is_modifier(DWORD vk)
+{
+    switch (vk) {
+    case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+    case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+    case VK_MENU: case VK_LMENU: case VK_RMENU:
+    case VK_LWIN: case VK_RWIN:
+        return true;
+    }
+    return false;
+}
+
+static LRESULT CALLBACK key_rec_hook(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HC_ACTION && g_key_rec) {
+        auto* k = (KBDLLHOOKSTRUCT*)lp;
+        if (!is_modifier(k->vkCode)) {
+            if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
+                BYTE mods = (GetAsyncKeyState(VK_CONTROL) < 0 ? HOTKEYF_CONTROL : 0) |
+                            (GetAsyncKeyState(VK_MENU) < 0 ? HOTKEYF_ALT : 0) |
+                            (GetAsyncKeyState(VK_SHIFT) < 0 ? HOTKEYF_SHIFT : 0);
+                PostMessageW(g_msgwnd, WM_APP_KEYREC, k->vkCode, mods);
+            }
+            return 1;   // the key is for the shortcut button only
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
 
 static void key_rec_start(HWND btn)
 {
     g_key_rec = true;
     UnregisterHotKey(g_msgwnd, HOTKEY_RESET);
+    if (!g_key_hook) g_key_hook = SetWindowsHookExW(WH_KEYBOARD_LL, key_rec_hook, g_inst, 0);
     SetWindowTextW(btn, L"Press keys…");
-    SetFocus(btn);
+    log_line(L"waiting for the reset shortcut (hook %ls)", g_key_hook ? L"ok" : L"failed");
 }
 
 // apply: use hk; otherwise keep the old shortcut.
@@ -1707,6 +1738,7 @@ static void key_rec_stop(bool apply, WORD hk)
 {
     if (!g_key_rec) return;
     g_key_rec = false;
+    if (g_key_hook) { UnhookWindowsHookEx(g_key_hook); g_key_hook = nullptr; }
     if (apply && hk != g_reset_key)
         set_reset_key(hk);            // registers the new one, or keeps the old
     else
@@ -1714,38 +1746,19 @@ static void key_rec_stop(bool apply, WORD hk)
     if (g_ui) SetDlgItemTextW(g_ui, IDC_RESET_KEY, hotkey_text(g_reset_key).c_str());
 }
 
+// A key pressed while the button waits (from key_rec_hook).
+static void key_rec_key(BYTE vk, BYTE mods)
+{
+    if (!g_key_rec) return;
+    if (vk == VK_ESCAPE && !mods) key_rec_stop(false, 0);
+    else if (vk == VK_BACK && !mods) key_rec_stop(true, 0);
+    else key_rec_stop(true, MAKEWORD(vk, mods));
+}
+
 static LRESULT CALLBACK key_btn_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (g_key_rec) {
-        switch (msg) {
-        case WM_GETDLGCODE:
-            return DLGC_WANTALLKEYS;
-        case WM_KEYDOWN:
-        case WM_SYSKEYDOWN: {
-            BYTE vk = (BYTE)wp;
-            bool ctrl = GetKeyState(VK_CONTROL) < 0, alt = GetKeyState(VK_MENU) < 0, shift = GetKeyState(VK_SHIFT) < 0;
-            if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN)
-                return 0;   // wait for the key that goes with them
-            if (!ctrl && !alt) {
-                if (vk == VK_ESCAPE) key_rec_stop(false, 0);
-                else if ((vk == VK_BACK || vk == VK_DELETE) && !shift) key_rec_stop(true, 0);
-                else MessageBeep(MB_OK);
-                return 0;
-            }
-            BYTE mods = (ctrl ? HOTKEYF_CONTROL : 0) | (alt ? HOTKEYF_ALT : 0) | (shift ? HOTKEYF_SHIFT : 0);
-            key_rec_stop(true, MAKEWORD(vk, mods));
-            return 0;
-        }
-        case WM_CHAR:
-        case WM_SYSCHAR:
-        case WM_KEYUP:
-        case WM_SYSKEYUP:
-            return 0;
-        case WM_KILLFOCUS:
-            key_rec_stop(false, 0);
-            break;
-        }
-    }
+    if (g_key_rec && msg == WM_KILLFOCUS)
+        key_rec_stop(false, 0);   // clicked elsewhere
     return CallWindowProcW(g_key_btn_proc, w, msg, wp, lp);
 }
 
@@ -2135,6 +2148,9 @@ static LRESULT CALLBACK main_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_HOTKEY:
         if (wp == HOTKEY_RESET) reset_one_pct();
+        return 0;
+    case WM_APP_KEYREC:
+        key_rec_key((BYTE)wp, (BYTE)lp);
         return 0;
     case WM_APP_EXIT:
         do_exit();
