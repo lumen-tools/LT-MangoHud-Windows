@@ -110,7 +110,7 @@ static std::atomic<bool> g_one_pct{false};   // show the 1% low in levels 2-4
 static const wchar_t* kOnePctName = L"Show 1% low (levels 2–4)";
 // Shortcut that starts the 1% low over, in the hotkey control's format
 // (LOBYTE: virtual key, HIBYTE: HOTKEYF_* modifiers). 0 = no shortcut.
-static const WORD kResetKeyDefault = MAKEWORD('M', HOTKEYF_CONTROL | HOTKEYF_ALT);
+static const WORD kResetKeyDefault = MAKEWORD('O', HOTKEYF_CONTROL | HOTKEYF_ALT);
 static WORD g_reset_key = kResetKeyDefault;
 static std::atomic<bool> g_reset_req{false};   // picked up by the overlay thread
 #define HOTKEY_RESET 1
@@ -1587,7 +1587,7 @@ static std::wstring key_name(BYTE vk)
     return b;
 }
 
-// "Ctrl+Alt+M" for a shortcut (LOBYTE: virtual key, HIBYTE: HOTKEYF_* modifiers).
+// "Ctrl+Alt+O" for a shortcut (LOBYTE: virtual key, HIBYTE: HOTKEYF_* modifiers).
 static std::wstring hotkey_text(WORD hk)
 {
     if (!hk) return L"None";
