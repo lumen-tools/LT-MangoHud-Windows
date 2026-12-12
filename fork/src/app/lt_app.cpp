@@ -72,11 +72,12 @@ enum {
     IDM_LEVEL0 = 1000, IDM_LEVEL1, IDM_LEVEL2, IDM_LEVEL3, IDM_LEVEL4,
     IDM_MODE_GAMES = 1050, IDM_MODE_ALWAYS,
     IDM_SCALE_SCREEN = 1060, IDM_SCALE_LINUX,
-    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS, IDM_ONE_PCT, IDM_SMOOTH_LS,
+    IDM_AUTOSTART = 1100, IDM_OPEN, IDM_EXIT, IDM_BYPASS, IDM_ONE_PCT, IDM_SMOOTH_LS, IDM_RESET_PCT,
     IDC_RADIO0 = 2000, IDC_RADIO1, IDC_RADIO2, IDC_RADIO3, IDC_RADIO4,
     IDC_MODE_GAMES = 2050, IDC_MODE_ALWAYS,
     IDC_SCALE_SCREEN = 2060, IDC_SCALE_LINUX, IDC_TITLE3,
     IDC_AUTOSTART = 2100, IDC_EXIT, IDC_TITLE, IDC_TITLE2, IDC_BYPASS, IDC_ONE_PCT, IDC_SMOOTH_LS,
+    IDC_RESET_LABEL, IDC_RESET_KEY, IDC_RESET_PCT,
     IDC_BP_TEXT = 2200, IDC_BP_LIST, IDC_BP_ADD, IDC_BP_DELETE, IDC_BP_CLOSE,
 };
 
@@ -106,6 +107,12 @@ static std::atomic<int> g_mode{MODE_GAMES};
 static std::atomic<int> g_scale{SCALE_SCREEN};
 static std::atomic<bool> g_one_pct{false};   // show the 1% low in levels 2-4
 static const wchar_t* kOnePctName = L"Show 1% low (levels 2–4)";
+// Shortcut that starts the 1% low over, in the hotkey control's format
+// (LOBYTE: virtual key, HIBYTE: HOTKEYF_* modifiers). 0 = no shortcut.
+static const WORD kResetKeyDefault = MAKEWORD('M', HOTKEYF_CONTROL | HOTKEYF_ALT);
+static WORD g_reset_key = kResetKeyDefault;
+static std::atomic<bool> g_reset_req{false};   // picked up by the overlay thread
+#define HOTKEY_RESET 1
 static std::atomic<bool> g_smooth_ls{true};  // draw on the CPU, like Live Meter
 static const wchar_t* kSmoothLsName = L"Smooth with Lossless Scaling";
 static std::atomic<bool> g_quit{false};
@@ -1169,6 +1176,11 @@ static void overlay_main()
                 new_target = false;
                 if (fpsmetrics) fpsmetrics->clear();
             }
+            // "Reset 1% low" (shortcut, tray menu or settings window).
+            if (g_reset_req.exchange(false) && fpsmetrics) {
+                fpsmetrics->clear();
+                fpsmetrics->reset_shown_until_ns = os_time_get_nano() + 2000000000ull;
+            }
             std::vector<uint64_t> frames;
             bool shown = false;
             if (tgt.desktop)
@@ -1545,6 +1557,55 @@ static void apply_smooth_ls(bool on)
     log_line(L"smooth with Lossless Scaling %ls", on ? L"on" : L"off");
 }
 
+// "Ctrl+Alt+M" for a shortcut in the hotkey control's format.
+static std::wstring hotkey_text(WORD hk)
+{
+    if (!hk) return L"none";
+    std::wstring t;
+    BYTE mods = HIBYTE(hk), vk = LOBYTE(hk);
+    if (mods & HOTKEYF_CONTROL) t += L"Ctrl+";
+    if (mods & HOTKEYF_ALT) t += L"Alt+";
+    if (mods & HOTKEYF_SHIFT) t += L"Shift+";
+    LONG sc = (LONG)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16;
+    if (mods & HOTKEYF_EXT) sc |= 1 << 24;
+    wchar_t name[64] = L"";
+    if (!GetKeyNameTextW(sc, name, 64)) swprintf(name, 64, L"Key %u", vk);
+    return t + name;
+}
+
+static bool register_reset_key(WORD hk)
+{
+    UnregisterHotKey(g_msgwnd, HOTKEY_RESET);
+    if (!hk) return true;
+    BYTE m = HIBYTE(hk);
+    UINT mods = MOD_NOREPEAT | ((m & HOTKEYF_CONTROL) ? MOD_CONTROL : 0) |
+                ((m & HOTKEYF_ALT) ? MOD_ALT : 0) | ((m & HOTKEYF_SHIFT) ? MOD_SHIFT : 0);
+    return RegisterHotKey(g_msgwnd, HOTKEY_RESET, mods, LOBYTE(hk)) != 0;
+}
+
+// Start the 1% low over. The overlay thread does it and shows "Reset".
+static void reset_one_pct()
+{
+    g_reset_req = true;
+    log_line(L"1%% low reset");
+}
+
+static void set_reset_key(WORD hk)
+{
+    if (hk && !LOBYTE(hk)) return;   // only modifiers so far: still typing
+    if (hk == g_reset_key) return;
+    if (!register_reset_key(hk)) {
+        register_reset_key(g_reset_key);   // keep the old one
+        if (g_ui) SendDlgItemMessageW(g_ui, IDC_RESET_KEY, HKM_SETHOTKEY, g_reset_key, 0);
+        MessageBoxW(g_ui, (hotkey_text(hk) + L" is already used by another program. Choose another shortcut.").c_str(),
+                    APP_NAME, MB_ICONWARNING);
+        return;
+    }
+    g_reset_key = hk;
+    set_reg_dword(L"ResetHotkey", hk);
+    log_line(L"reset shortcut %ls", hotkey_text(hk).c_str());
+}
+
 static void apply_mode(int mode)
 {
     if (mode != MODE_GAMES && mode != MODE_ALWAYS) return;
@@ -1572,6 +1633,9 @@ static void show_menu()
     CheckMenuRadioItem(m, IDM_LEVEL0, IDM_LEVEL4, IDM_LEVEL0 + g_level.load(), MF_BYCOMMAND);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_one_pct.load() ? MF_CHECKED : 0), IDM_ONE_PCT, kOnePctName);
+    std::wstring reset_item = L"Reset 1% low";
+    if (g_reset_key) reset_item += L"\t" + hotkey_text(g_reset_key);
+    AppendMenuW(m, MF_STRING, IDM_RESET_PCT, reset_item.c_str());
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     for (int i = 0; i < 2; i++)
         AppendMenuW(m, MF_STRING, IDM_MODE_GAMES + i, kModeNames[i]);
@@ -1633,7 +1697,19 @@ static void ui_create_controls(HWND w)
     }
     y += S(6);
     ctl(L"BUTTON", kOnePctName, WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, x + S(8), y, cw, rh, IDC_ONE_PCT, g_font);
-    y += rh;
+    y += rh + S(4);
+    {
+        // "Reset 1% low: [Ctrl + Alt + M] [Reset]"
+        int lw = S(88), bw = S(64), kx = x + S(8) + lw, kw = cw - S(8) - lw - bw - S(6);
+        ctl(L"STATIC", L"Reset 1% low:", SS_CENTERIMAGE, x + S(8), y, lw, S(24), IDC_RESET_LABEL, g_font);
+        ctl(HOTKEY_CLASSW, L"", WS_TABSTOP | WS_BORDER, kx, y, kw, S(24), IDC_RESET_KEY, g_font);
+        HWND hk = GetDlgItem(w, IDC_RESET_KEY);
+        // A shortcut needs Ctrl or Alt: plain keys and Shift+key clash with games.
+        SendMessageW(hk, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, HOTKEYF_CONTROL | HOTKEYF_ALT);
+        SendMessageW(hk, HKM_SETHOTKEY, g_reset_key, 0);
+        ctl(L"BUTTON", L"Reset", WS_TABSTOP | BS_PUSHBUTTON, kx + kw + S(6), y, bw, S(24), IDC_RESET_PCT, g_font);
+        y += S(24);
+    }
     y += S(12);
     ctl(L"STATIC", L"Where to show it", WS_GROUP, x, y, cw, rh, IDC_TITLE2, g_font_bold);
     y += rh + S(2);
@@ -1692,6 +1768,9 @@ static LRESULT CALLBACK ui_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if ((id == IDC_SCALE_SCREEN || id == IDC_SCALE_LINUX) && HIWORD(wp) == BN_CLICKED) apply_scale(id - IDC_SCALE_SCREEN);
         else if (id == IDC_AUTOSTART) { set_autostart(SendDlgItemMessageW(w, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED); ui_sync(); }
         else if (id == IDC_ONE_PCT) apply_one_pct(SendDlgItemMessageW(w, IDC_ONE_PCT, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        else if (id == IDC_RESET_KEY && HIWORD(wp) == EN_CHANGE)
+            set_reset_key((WORD)SendDlgItemMessageW(w, IDC_RESET_KEY, HKM_GETHOTKEY, 0, 0));
+        else if (id == IDC_RESET_PCT) reset_one_pct();
         else if (id == IDC_SMOOTH_LS) apply_smooth_ls(SendDlgItemMessageW(w, IDC_SMOOTH_LS, BM_GETCHECK, 0, 0) == BST_CHECKED);
         else if (id == IDC_BYPASS) open_bypass();
         else if (id == IDC_EXIT) do_exit();
@@ -1954,6 +2033,7 @@ static LRESULT CALLBACK main_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         else if (id == IDM_AUTOSTART) { set_autostart(!autostart_enabled()); ui_sync(); }
         else if (id == IDM_OPEN) open_ui();
         else if (id == IDM_ONE_PCT) apply_one_pct(!g_one_pct.load());
+        else if (id == IDM_RESET_PCT) reset_one_pct();
         else if (id == IDM_SMOOTH_LS) apply_smooth_ls(!g_smooth_ls.load());
         else if (id == IDM_BYPASS) open_bypass();
         else if (id == IDM_EXIT) do_exit();
@@ -1965,6 +2045,9 @@ static LRESULT CALLBACK main_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
             tray_balloon(APP_NAME,
                 L"Frame rate measurement could not be started. The overlay will show 0 FPS.");
         }
+        return 0;
+    case WM_HOTKEY:
+        if (wp == HOTKEY_RESET) reset_one_pct();
         return 0;
     case WM_APP_EXIT:
         do_exit();
@@ -2047,13 +2130,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     g_mode = reg_dword(L"Mode", MODE_GAMES) == MODE_ALWAYS ? MODE_ALWAYS : MODE_GAMES;
     g_scale = reg_dword(L"Scale", SCALE_SCREEN) == SCALE_LINUX ? SCALE_LINUX : SCALE_SCREEN;
     g_one_pct = reg_dword(L"OnePercentLow", 0) != 0;
+    g_reset_key = (WORD)reg_dword(L"ResetHotkey", kResetKeyDefault);
     g_smooth_ls = reg_dword(L"SmoothLosslessScaling", 1) != 0;
     load_bypass();
     write_mangohud_config();
     log_line(L"start (level %d, mode %d, %d bypassed)", g_level.load(), g_mode.load(), (int)g_bypass.size());
     lt_log_hook = nvml_log_hook;
 
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_HOTKEY_CLASS };
     InitCommonControlsEx(&icc);
 
     HICON big = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
@@ -2098,6 +2182,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     ChangeWindowMessageFilterEx(g_msgwnd, g_taskbar_created, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g_msgwnd, WM_COMMAND, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g_msgwnd, WM_APP_EXIT, MSGFLT_ALLOW, nullptr);
+    if (!register_reset_key(g_reset_key))
+        log_line(L"reset shortcut %ls is used by another program", hotkey_text(g_reset_key).c_str());
     tray_add();
 
     if (crash_fallback) {

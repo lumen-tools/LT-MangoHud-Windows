@@ -169,6 +169,10 @@ class fpsMetrics {
             resetting = false;
         }
 
+        // LT MangoHud Windows: until this time the overlay shows "Reset" in
+        // place of the value, so a reset by shortcut or menu can be seen.
+        uint64_t reset_shown_until_ns = 0;
+
         // Forget all frames and values (LT MangoHud Windows: a new game).
         void clear() {
             std::lock_guard<std::mutex> lock(mtx);

@@ -1592,11 +1592,16 @@ void HudElements::fps_metrics(){
         ImguiNextColumnFirstItem();
         HUDElements.TextColored(HUDElements.colors.engine, "%s", metric.display_name.c_str());
         ImguiNextColumnOrNewRow();
-        right_aligned_text(HUDElements.colors.text, HUDElements.ralign_width, "%.0f", metric.value);
-        ImGui::SameLine(0, 1.0f);
-        ImGui::PushFont(HUDElements.sw_stats->font_small);
-        HUDElements.TextColored(HUDElements.colors.text, "FPS");
-        ImGui::PopFont();
+        if (os_time_get_nano() < fpsmetrics->reset_shown_until_ns) {
+            // Just reset (LT MangoHud Windows): say so for a moment.
+            right_aligned_text(HUDElements.colors.text, HUDElements.ralign_width, "Reset");
+        } else {
+            right_aligned_text(HUDElements.colors.text, HUDElements.ralign_width, "%.0f", metric.value);
+            ImGui::SameLine(0, 1.0f);
+            ImGui::PushFont(HUDElements.sw_stats->font_small);
+            HUDElements.TextColored(HUDElements.colors.text, "FPS");
+            ImGui::PopFont();
+        }
         // Horizontal bar: label and value fill their two cells, like "FPS";
         // one more column would leave an empty gap before the next element.
         if (!HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_horizontal])
