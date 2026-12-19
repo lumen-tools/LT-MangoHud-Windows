@@ -2186,6 +2186,27 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     }
 
     bool quit_request = cmdline && wcsstr(cmdline, L"--quit");
+
+    // UIAccess: LTMangoHudWindows.exe asks Windows for the band above all normal windows (as the on-screen keyboard),
+    // so the overlay shows above games in full screen too. Windows grants it only to a signed program in Program
+    // Files started through the shell - not by Task Scheduler. The task and the Start menu run LTMangoHudStart.exe
+    // (the same program without uiAccess), which starts LTMangoHudWindows.exe through the shell; if Windows refuses,
+    // it runs the overlay itself (below full screen games, as before).
+    {
+        wchar_t self[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        wchar_t* name = wcsrchr(self, L'\\');
+        if (!quit_request && name && _wcsicmp(name + 1, L"LTMangoHudStart.exe") == 0) {
+            std::wstring main_exe = std::wstring(self, name + 1) + L"LTMangoHudWindows.exe";
+            SHELLEXECUTEINFOW sei = { sizeof(sei) };
+            sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+            sei.lpFile = main_exe.c_str();
+            sei.lpParameters = cmdline;
+            sei.nShow = SW_SHOWNORMAL;
+            if (ShellExecuteExW(&sei)) return 0;
+        }
+    }
+
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\LTMangoHudWindows");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND other = FindWindowW(WND_CLASS, nullptr);
@@ -2238,6 +2259,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
     load_bypass();
     write_mangohud_config();
     log_line(L"start (level %d, mode %d, %d bypassed)", g_level.load(), g_mode.load(), (int)g_bypass.size());
+    {
+        DWORD ui = 0, len = 0;
+        HANDLE tok = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+            GetTokenInformation(tok, TokenUIAccess, &ui, sizeof(ui), &len);
+            CloseHandle(tok);
+        }
+        log_line(ui ? L"uiAccess: the overlay shows above full screen games"
+                    : L"no uiAccess: the overlay stays below games in exclusive full screen");
+    }
     lt_log_hook = nvml_log_hook;
 
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };

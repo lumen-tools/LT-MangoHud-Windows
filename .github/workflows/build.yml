@@ -1,0 +1,35 @@
+name: Build
+
+# Builds the setup on every push to main (artifact "LT-MangoHud-Windows-Setup").
+# A draft release: Actions -> Build -> Run workflow, draft = v1.10.0. A draft does not create the tag; GitHub creates
+# it only when the draft is published.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: 'Draft release tag (e.g. v1.10.0); empty = build only'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (MinGW, signed for UIAccess, NSIS setup)
+        run: ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LT-MangoHud-Windows-Setup
+          path: installer/LT MangoHud Windows Setup.exe
+      - name: Draft release
+        if: startsWith(github.event.inputs.draft, 'v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.draft }}
+        run: gh release create "$TAG" "installer/LT MangoHud Windows Setup.exe" --draft --target "${GITHUB_SHA}" --generate-notes --title "LT MangoHud Windows ${TAG#v}"
