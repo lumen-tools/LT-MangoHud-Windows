@@ -3,7 +3,7 @@ ManifestDPIAware true
 SetCompressor /SOLID lzma
 
 !define APPNAME   "LT MangoHud Windows"
-!define VERSION   "1.10.0"
+!define VERSION   "1.10.1"
 !define EXE       "LTMangoHudWindows.exe"
 !define STARTEXE  "LTMangoHudStart.exe"
 !define CERTNAME  "CN=LT MangoHud Windows local signing (lumen-tools)"
@@ -21,7 +21,7 @@ InstallDir "$PROGRAMFILES64\${APPNAME}"
 RequestExecutionLevel admin
 BrandingText "${APPNAME} ${VERSION}"
 
-VIProductVersion "1.10.0.0"
+VIProductVersion "1.10.1.0"
 VIAddVersionKey "ProductName" "${APPNAME}"
 VIAddVersionKey "FileDescription" "${APPNAME} Setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
