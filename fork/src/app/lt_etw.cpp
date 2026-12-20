@@ -157,10 +157,8 @@ start_result start()
     });
 
     // ETW delivers real-time events in batches (about once per second), which
-    // makes the frame-time graph jump. Flush often and hand the finished
-    // presents over right away - but not too often: every flush hands over one
-    // buffer per CPU core, and with thousands of them per second Windows runs
-    // out of buffers and drops events ("ETW: events lost", wrong frame rates).
+    // makes the frame-time graph jump. Flush every few ms and hand the
+    // finished presents over right away.
     g_pump_thread = std::thread([] {
         lt_reserve_crash_stack();
         while (g_running) {
@@ -173,7 +171,7 @@ start_result start()
                 ControlTraceW(s, nullptr, p, EVENT_TRACE_CONTROL_FLUSH);
             }
             pump();
-            Sleep(20);
+            Sleep(8);
         }
     });
     return start_result::ok;

@@ -60,7 +60,7 @@ Cross-compiled on Ubuntu 24.04 with MinGW-w64, Meson and NSIS:
 ./build.sh
 ```
 
-The result is `installer/LT MangoHud Windows Setup.exe` (also built by GitHub Actions; a draft release: Actions → Build → Run workflow with `draft = v1.x.y`).
+The result is `installer/LT MangoHud Windows Setup.exe`.
 
 - `fork/` contains MangoHud-Windows with the changes for this program. The app itself is in `fork/src/app/`.
 - `fork/src/app/presentmon/` contains PresentMon's PresentData library with small additions for MinGW-w64 (`mingw_compat.h`, `mingw_compat.cpp` and minimal stand-ins for PresentMon's logging and utility headers).
