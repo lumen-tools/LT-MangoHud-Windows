@@ -48,7 +48,7 @@ When reporting a problem, please attach `%APPDATA%\MangoHud\app.log` and a scree
 
 ## Known limitations
 
-- **Fullscreen games**: the overlay uses Windows' **UIAccess** band (the layer of the on-screen keyboard), so it shows above fullscreen games, not only borderless ones. Windows grants this only to signed programs in Program Files started through the shell: every build signs the program with its own certificate (whose private key is deleted right after), and the setup adds that certificate to the trusted certificates (the uninstall removes it). The scheduled task starts `LTMangoHudStart.exe`, which starts `LTMangoHudWindows.exe` that way; if Windows refuses, it runs the overlay itself without UIAccess. `app.log` says which. A few older games in true exclusive fullscreen (that take over the screen) can still cover it.
+- Games in **true exclusive fullscreen** cover the overlay. Borderless or windowed fullscreen works.
 - Outside of games (with "Show always"), the FPS counter shows 0.
 - **Lossless Scaling**: use the capture API **WGC**. The option **Smooth with Lossless Scaling** (on by default) fixes the stutters and short freezes of the overlay while Lossless Scaling scales: the overlay then runs smoothly. Only with the option turned off can the overlay stutter or freeze for a moment, because the GPUs are fully busy then. **DXGI** does not work properly with this overlay: it captures the whole screen and counts every time Windows redraws the screen as a new frame, so every overlay update counts as a game frame. Lossless Scaling then shows a wrong base frame rate and paces frames unevenly. Hiding the overlay from screen capture does not help, as Windows still redraws the screen for each overlay update.
 

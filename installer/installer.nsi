@@ -3,10 +3,8 @@ ManifestDPIAware true
 SetCompressor /SOLID lzma
 
 !define APPNAME   "LT MangoHud Windows"
-!define VERSION   "1.10.1"
+!define VERSION   "1.10.0"
 !define EXE       "LTMangoHudWindows.exe"
-!define STARTEXE  "LTMangoHudStart.exe"
-!define CERTNAME  "CN=LT MangoHud Windows local signing (lumen-tools)"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\LT MangoHud Windows"
 !define OLDKEY    "Software\Microsoft\Windows\CurrentVersion\Uninstall\MangoHud Overlay"
 
@@ -21,7 +19,7 @@ InstallDir "$PROGRAMFILES64\${APPNAME}"
 RequestExecutionLevel admin
 BrandingText "${APPNAME} ${VERSION}"
 
-VIProductVersion "1.10.1.0"
+VIProductVersion "1.10.0.0"
 VIAddVersionKey "ProductName" "${APPNAME}"
 VIAddVersionKey "FileDescription" "${APPNAME} Setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
@@ -136,25 +134,14 @@ Section "Install"
     RMDir "$1"
   ${EndIf}
 
-  ; --- stop a running copy (1.10+: through the starter; uiAccess programs cannot be started directly) ---
-  ${If} ${FileExists} "$INSTDIR\${STARTEXE}"
-    ExecWait '"$INSTDIR\${STARTEXE}" --quit'
-  ${ElseIf} ${FileExists} "$INSTDIR\${EXE}"
+  ; --- stop a running copy ---
+  IfFileExists "$INSTDIR\${EXE}" 0 +2
     ExecWait '"$INSTDIR\${EXE}" --quit'
-  ${EndIf}
-  nsExec::Exec 'taskkill /F /IM "${EXE}" /IM "${STARTEXE}"'
+  nsExec::Exec 'taskkill /F /IM "${EXE}"'
   Pop $0
 
   SetOutPath "$INSTDIR"
   File "${EXE}"
-  File "${STARTEXE}"
-  ; --- UIAccess: trust this build's certificate (its private key no longer exists), replacing an earlier one ---
-  InitPluginsDir
-  SetOutPath "$PLUGINSDIR"
-  File "LT-MangoHud-signing.cer"
-  nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem Cert:\LocalMachine\Root,Cert:\LocalMachine\TrustedPublisher | Where-Object { $$_.Subject -eq '${CERTNAME}' } | Remove-Item; Import-Certificate -FilePath '$PLUGINSDIR\LT-MangoHud-signing.cer' -CertStoreLocation Cert:\LocalMachine\Root | Out-Null; Import-Certificate -FilePath '$PLUGINSDIR\LT-MangoHud-signing.cer' -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null"`
-  Pop $0
-  SetOutPath "$INSTDIR"
   File "app.ico"
   File "LICENSE-MangoHud.txt"
   File "THIRD_PARTY_NOTICES.txt"
@@ -194,7 +181,7 @@ Section "Install"
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File "tasks.ps1"
-  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\tasks.ps1" create "$INSTDIR\${STARTEXE}"'
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\tasks.ps1" create "$INSTDIR\${EXE}"'
   Pop $0
   ${If} $0 != 0
     MessageBox MB_ICONEXCLAMATION "The scheduled task for ${APPNAME} could not be created (code $0).$\r$\nYou can still start the program from its folder."
@@ -220,13 +207,9 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
-  IfFileExists "$INSTDIR\${STARTEXE}" 0 +2
-    ExecWait '"$INSTDIR\${STARTEXE}" --quit'
-  nsExec::Exec 'taskkill /F /IM "${EXE}" /IM "${STARTEXE}"'
-  Pop $0
-
-  ; The signing certificate this setup trusted
-  nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem Cert:\LocalMachine\Root,Cert:\LocalMachine\TrustedPublisher | Where-Object { $$_.Subject -eq '${CERTNAME}' } | Remove-Item"`
+  IfFileExists "$INSTDIR\${EXE}" 0 +2
+    ExecWait '"$INSTDIR\${EXE}" --quit'
+  nsExec::Exec 'taskkill /F /IM "${EXE}"'
   Pop $0
 
   ; PawnIO driver: remove only if this Setup installed it
