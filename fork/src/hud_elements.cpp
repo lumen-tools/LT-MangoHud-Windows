@@ -1264,7 +1264,9 @@ void HudElements::battery(){
                     char time_buffer[32];
                     snprintf(time_buffer, sizeof(time_buffer), "%02d:%02d", static_cast<int>(hours), static_cast<int>(minutes));
 
-                    if (!HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_horizontal] && !HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_hud_compact]){
+                    // Without the wattage (level 3) the time fits right next to the percent, no extra row needed.
+                    if (!HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_horizontal] && !HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_hud_compact]
+                        && HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_battery_watt]){
                         ImGui::TableNextRow();
                         ImGui::NextColumn();
                         ImGui::PushFont(HUDElements.sw_stats->font_small);

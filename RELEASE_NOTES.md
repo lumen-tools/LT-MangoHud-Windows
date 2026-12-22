@@ -1,4 +1,3 @@
-## What's new in 2.0.0
+## What's new in 2.0.1
 
-- **Above Lossless Scaling and fullscreen games:** the overlay now uses Windows' **UIAccess** band, the layer of the on-screen keyboard. It stays visible while Lossless Scaling scales a game (its picture window covered the overlay before) and above most fullscreen games, not only borderless ones. Games that present straight to the screen, past Windows' compositor (RDR2 in fullscreen, for example), and games in true exclusive fullscreen can still cover it.
-- **How it works:** Windows grants UIAccess only to signed programs in Program Files started through the shell. Every build signs the program with its own certificate and deletes the private key right after; the setup adds that certificate to the trusted certificates and the uninstall removes it. The autostart task starts `LTMangoHudStart.exe`, which starts the overlay that way; if Windows refuses, it runs the overlay itself without UIAccess, as before. `app.log` says which.
+- **Remaining battery time in level 3:** next to the battery percent, as hours:minutes, while the laptop runs on battery (level 2 and level 4 already show it). On AC power the plug icon is shown, as before. Also with "Show 1% low".
