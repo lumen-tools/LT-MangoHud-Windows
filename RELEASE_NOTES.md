@@ -1,4 +1,5 @@
-## What's new in 2.0.0
+## What's new in 2.0.1
 
-- **Above Lossless Scaling and fullscreen games:** the overlay now uses Windows' **UIAccess** band, the layer of the on-screen keyboard. It stays visible while Lossless Scaling scales a game (its picture window covered the overlay before) and above most fullscreen games, not only borderless ones. Games that present straight to the screen, past Windows' compositor (RDR2 in fullscreen, for example), and games in true exclusive fullscreen can still cover it.
-- **How it works:** Windows grants UIAccess only to signed programs in Program Files started through the shell. Every build signs the program with its own certificate and deletes the private key right after; the setup adds that certificate to the trusted certificates and the uninstall removes it. The autostart task starts `LTMangoHudStart.exe`, which starts the overlay that way; if Windows refuses, it runs the overlay itself without UIAccess, as before. `app.log` says which.
+- **Remaining battery time follows what the PC really uses:** it is now the remaining capacity divided by the average of the last 25 readings of the power draw (12.5 seconds), as MangoHud calculates it on SteamOS. Before, it was Windows' own estimate, which follows a change of the load slowly, for example after starting a game. Windows' estimate is only used when the battery does not report its capacity or its power draw.
+
+Everything else works as in 2.0.0.
