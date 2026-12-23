@@ -47,6 +47,12 @@ Pick a level from 1 to 4, the same levels as the Steam Deck's performance overla
 
 The program runs as administrator, because Windows only gives frame-rate events to elevated programs.
 
+**Why there is only an installer:** Windows lets an overlay show above fullscreen games and above Lossless Scaling's picture only if it is signed and installed in Program Files (UIAccess, see [Known limitations](#known-limitations)). A portable version could be covered there.
+
+- **Advantages:** visible above most fullscreen games and above Lossless Scaling; starts with Windows without a UAC prompt; removed completely in Windows *Settings → Apps*.
+- **Disadvantages:** needs administrator rights; adds the certificate of this build to Windows' trusted certificates (uninstalling removes it); cannot be run from a USB stick.
+- **Exceptions:** some games still cover the overlay, e.g. Red Dead Redemption 2 in fullscreen or games in true exclusive fullscreen. For those, use the [MangoHud RTSS Overlays](https://github.com/lumen-tools/MangoHud-RTSS-Overlays), which RTSS draws inside the game.
+
 **Update:** run the new setup, over the old version. Your settings are kept.
 
 **Uninstall:** Windows *Settings → Apps → LT MangoHud Windows*. This removes everything, the settings and PawnIO (if Setup installed it) included.
