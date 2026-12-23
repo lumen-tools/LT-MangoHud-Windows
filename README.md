@@ -11,6 +11,12 @@ Pick a level from 1 to 4, the same levels as the Steam Deck's performance overla
   <sub>The settings window.</sub>
 </p>
 
+## Remaining battery time in the overlay: a rarity on Windows
+
+**See how long your battery will last while you play, as real hours and minutes: `2:30`, not a decimal number such as `2.5 h`.**
+SteamOS has this built in. On Windows there is hardly any known way to get it as an overlay in games, and it usually means setting up several programs by hand.
+Here it works right after the installation, without any other program: choose level 2 or 4 and unplug the charger. The time is calculated as MangoHud does it on SteamOS, from the remaining capacity and the average power draw of the last 12.5 seconds, so it follows what the game really uses.
+
 ## Features
 
 - **Levels 0–4**: Off, Frame rate, Horizontal bar, Extended, Detailed
