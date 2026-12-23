@@ -39,11 +39,17 @@ Pick a level from 1 to 4, the same levels as the Steam Deck's performance overla
 
 ## Install
 
-1. Download `LT MangoHud Windows Setup.exe` from [Releases](../../releases/latest).
-2. Run it and follow the steps.
+**Type:** Windows **installer**, for Windows 10 and 11 (64-bit). There is no portable version. On SteamOS the same overlay is built in.
+
+1. Download `LT.MangoHud.Windows.Setup.exe` from [Releases](../../releases/latest).
+2. Run it and follow the steps. Windows asks for administrator rights. If SmartScreen warns (the program is not commercially signed): *More info → Run anyway*.
 3. Use the tray icon to choose a level.
 
-Requirements: Windows 10 or 11 (64-bit). The program runs as administrator, because Windows only gives frame-rate events to elevated programs.
+The program runs as administrator, because Windows only gives frame-rate events to elevated programs.
+
+**Update:** run the new setup, over the old version. Your settings are kept.
+
+**Uninstall:** Windows *Settings → Apps → LT MangoHud Windows*. This removes everything, the settings and PawnIO (if Setup installed it) included.
 
 ## Tested hardware
 
