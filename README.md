@@ -5,6 +5,12 @@ Pick a level from 1 to 4, the same levels as the Steam Deck's performance overla
 
 **It does not inject anything into games.** The overlay is a separate, transparent, click-through window. Frame rates come from Windows performance events (ETW), measured with [PresentMon](https://github.com/GameTechDev/PresentMon)'s library.
 
+<p align="center">
+  <img src="docs/images/settings.png" width="330" alt="LT MangoHud Windows settings window">
+  <br>
+  <sub>The settings window.</sub>
+</p>
+
 ## Features
 
 - **Levels 0–4**: Off, Frame rate, Horizontal bar, Extended, Detailed
