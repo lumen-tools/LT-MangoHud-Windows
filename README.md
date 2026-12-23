@@ -32,6 +32,7 @@ Pick a level from 1 to 4, the same levels as the Steam Deck's performance overla
 - **Bypass**: add any program (.exe) to a list, and the overlay is never shown for it, for the programs it starts (for example the emulators a launcher like RetroBat starts) or for programs in its folder. Open it with the "Bypass…" button in the settings window or in the tray menu; "Add…" picks an .exe, "Delete" removes the selected one
 - FPS and frame-time graph
 - GPU load, temperature, clocks, power and VRAM; CPU load, clock and power; RAM, battery and more
+- Remaining battery time (levels 2 and 4, while on battery): the remaining capacity divided by the average power draw of the last 30 seconds, the same as in the [MangoHud RTSS Overlays](https://github.com/lumen-tools/MangoHud-RTSS-Overlays)
 - Values your hardware does not report are hidden automatically
 - Optional: CPU temperature via the signed [PawnIO](https://github.com/namazso/PawnIO) driver, which Setup offers only if your PC needs it
 - Clean uninstall from Windows Settings, which removes everything, including PawnIO if Setup installed it
