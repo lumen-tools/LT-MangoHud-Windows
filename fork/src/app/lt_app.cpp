@@ -105,7 +105,7 @@ static UINT g_taskbar_created;
 static std::wstring g_cfg_dir;
 static std::atomic<int> g_level{2};
 static std::atomic<int> g_mode{MODE_GAMES};
-static std::atomic<int> g_scale{SCALE_SCREEN};
+static std::atomic<int> g_scale{SCALE_LINUX};
 static std::atomic<bool> g_one_pct{false};   // show the 1% low in levels 2-4
 static const wchar_t* kOnePctName = L"Show 1% low (levels 2–4)";
 // Shortcut that starts the 1% low over, in the hotkey control's format
@@ -2256,7 +2256,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int)
         }
     }
     g_mode = reg_dword(L"Mode", MODE_GAMES) == MODE_ALWAYS ? MODE_ALWAYS : MODE_GAMES;
-    g_scale = reg_dword(L"Scale", SCALE_SCREEN) == SCALE_LINUX ? SCALE_LINUX : SCALE_SCREEN;
+    g_scale = reg_dword(L"Scale", SCALE_LINUX) == SCALE_SCREEN ? SCALE_SCREEN : SCALE_LINUX;
     g_one_pct = reg_dword(L"OnePercentLow", 0) != 0;
     g_reset_key = (WORD)reg_dword(L"ResetHotkey", kResetKeyDefault);
     g_smooth_ls = reg_dword(L"SmoothLosslessScaling", 1) != 0;
