@@ -43,6 +43,7 @@
 #include "../cpu.h"
 #include "../gpu.h"
 #include "lt_etw.h"
+#include "frame_pacer.h"
 #include "../fps_metrics.h"
 
 extern overlay_params* _params;
@@ -1026,6 +1027,7 @@ static void overlay_main()
     uint64_t fps_win_ns = 0;      // frame rate window: time and frames so far
     uint32_t fps_win_frames = 0;
     double fps_from_frames = 0;
+    frame_pacer pacer;            // frames on their way into the graph
     ULONGLONG last_desktop_draw = 0;
     LARGE_INTEGER qf, q0, q1;
     QueryPerformanceFrequency(&qf);
@@ -1172,6 +1174,7 @@ static void overlay_main()
             fps_from_frames = 0;
             last_shown = -1;
             new_target = true;
+            pacer.clear();
         }
         {
             std::lock_guard<std::mutex> lk(notifier.mutex);
@@ -1198,7 +1201,6 @@ static void overlay_main()
                          (unsigned long)src_pid);
             }
             for (uint64_t ft : frames) {
-                update_hud_info_with_frametime(sw_stats, params, vendor, ft);
                 // The frame rate as MangoHud computes it (frames / time, every
                 // fps_sampling_period), but over the frames' own times: ETW
                 // hands frames over in batches, and the time they are read
@@ -1211,7 +1213,17 @@ static void overlay_main()
                     fps_win_frames = 0;
                 }
             }
-            if (fps_from_frames > 0 && !frames.empty())
+            // Into the graph each frame goes at its own time, a tenth of a second late: Windows reports them in
+            // batches, and the graph jumped by several at once.
+            {
+                LARGE_INTEGER c;
+                QueryPerformanceCounter(&c);
+                const int64_t ns = (int64_t)((double)c.QuadPart * 1e9 / qf.QuadPart);
+                pacer.add(ns, frames);
+                for (uint64_t ft : pacer.take(pacer.due(ns - 100000000)))
+                    update_hud_info_with_frametime(sw_stats, params, vendor, ft);
+            }
+            if (fps_from_frames > 0)
                 sw_stats.fps = fps_from_frames;
             if (!frames.empty()) {
                 last_frame = now;

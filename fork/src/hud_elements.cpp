@@ -1062,8 +1062,13 @@ void HudElements::frame_timing(){
                                     ImVec2(width, height));
             } else {
                 if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_horizontal]) {
-                    ImGui::PlotLines(hash, get_time_stat, HUDElements.sw_stats,
-                    ARRAY_SIZE(HUDElements.sw_stats->frames_stats), 0,
+                    // LT MangoHud Windows: one frame per pixel, the newest 150. All 200 on 150 pixels left out some
+                    // of them, others with every move, and the line twitched.
+                    constexpr int shown = 150;
+                    static_assert(ARRAY_SIZE(HUDElements.sw_stats->frames_stats) >= shown);
+                    ImGui::PlotLines(hash, [](void* d, int i) {
+                        return get_time_stat(d, i + (int)ARRAY_SIZE(HUDElements.sw_stats->frames_stats) - shown);
+                    }, HUDElements.sw_stats, shown, 0,
                     NULL, min_time, max_time,
                     ImVec2(width, height));
                 } else {
