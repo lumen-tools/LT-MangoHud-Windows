@@ -1671,9 +1671,10 @@ static void show_menu()
         AppendMenuW(m, MF_STRING, IDM_MODE_GAMES + i, kModeNames[i]);
     CheckMenuRadioItem(m, IDM_MODE_GAMES, IDM_MODE_ALWAYS, IDM_MODE_GAMES + g_mode.load(), MF_BYCOMMAND);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    for (int i = 0; i < 2; i++)
+    for (int i : { SCALE_LINUX, SCALE_SCREEN })   // the default first
         AppendMenuW(m, MF_STRING, IDM_SCALE_SCREEN + i, kScaleNames[i]);
-    CheckMenuRadioItem(m, IDM_SCALE_SCREEN, IDM_SCALE_LINUX, IDM_SCALE_SCREEN + g_scale.load(), MF_BYCOMMAND);
+    UINT scale_id = IDM_SCALE_SCREEN + g_scale.load();
+    CheckMenuRadioItem(m, scale_id, scale_id, scale_id, MF_BYCOMMAND);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_smooth_ls.load() ? MF_CHECKED : 0), IDM_SMOOTH_LS, kSmoothLsName);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -1825,8 +1826,8 @@ static void ui_create_controls(HWND w)
     y += S(12);
     ctl(L"STATIC", L"Overlay size", WS_GROUP, x, y, cw, rh, IDC_TITLE3, g_font_bold);
     y += rh + S(2);
-    for (int i = 0; i < 2; i++) {
-        ctl(L"BUTTON", kScaleNames[i], WS_TABSTOP | BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP : 0),
+    for (int i : { SCALE_LINUX, SCALE_SCREEN }) {   // the default first
+        ctl(L"BUTTON", kScaleNames[i], WS_TABSTOP | BS_AUTORADIOBUTTON | (i == SCALE_LINUX ? WS_GROUP : 0),
             x + S(8), y, cw, rh, IDC_SCALE_SCREEN + i, g_font);
         y += rh;
     }
