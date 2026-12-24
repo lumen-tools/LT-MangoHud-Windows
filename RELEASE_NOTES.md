@@ -1,7 +1,8 @@
-## What's new in 2.0.2
+## What's new in 2.0.3
 
-- **Fixed: the overlay disappeared in the middle of a game and did not come back**, for example in Red Dead Redemption 2 with Lossless Scaling. The frame counting had stopped, and without frames the game no longer counted as a game. A cause for such a hang is removed, and if the counting ever stops again, LT MangoHud starts it again by itself within seconds.
+- **Fixed: the overlay disappeared in the middle of a game and did not come back.** When HWiNFO is killed instead of closed, its own frame counting stays behind in Windows, fills up in less than a minute and then blocks that of other programs. LT MangoHud now ends such a leftover and starts its own counting again.
 - **The overlay stays while Lossless Scaling scales the game**, also when Windows reports no frames of the game itself.
+- If frames cannot be counted for a moment, the overlay shows "-" instead of 0.
 
 Also new since 2.0.0:
 

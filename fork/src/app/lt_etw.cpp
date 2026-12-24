@@ -8,6 +8,7 @@
 // instead, as before.
 #include "lt_etw.h"
 #include <evntrace.h>
+#include <tlhelp32.h>
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -141,8 +142,52 @@ void say(const char* fmt, ...)
     lt_log_hook(b);
 }
 
+bool hwinfo_runs()
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return true;   // unknown: leave its session alone
+    bool found = false;
+    PROCESSENTRY32W pe = { sizeof(pe) };
+    if (Process32FirstW(snap, &pe))
+        do found = _wcsnicmp(pe.szExeFile, L"hwinfo", 6) == 0;
+        while (!found && Process32NextW(snap, &pe));
+    CloseHandle(snap);
+    return found;
+}
+
+// HWiNFO counts frames too (PresentMon), in an ETW session of its own. If HWiNFO is killed, that session stays in
+// Windows with nobody reading it. It fills its backing file in less than a minute, and from then on our session loses
+// its events as well. Such a session is ended here, only while no HWiNFO runs.
+// With `list`, the sessions that lose events go into the log.
+void end_orphans(bool list)
+{
+    struct props_t { EVENT_TRACE_PROPERTIES p; wchar_t name[1024]; wchar_t file[1024]; };
+    std::vector<props_t> all(64);
+    std::vector<EVENT_TRACE_PROPERTIES*> ptr;
+    for (auto& a : all) {
+        memset(&a, 0, sizeof(a));
+        a.p.Wnode.BufferSize = sizeof(a);
+        a.p.LoggerNameOffset = offsetof(props_t, name);
+        a.p.LogFileNameOffset = offsetof(props_t, file);
+        ptr.push_back(&a.p);
+    }
+    ULONG n = 0;
+    ULONG st = QueryAllTracesW(ptr.data(), (ULONG)ptr.size(), &n);
+    if (st != ERROR_SUCCESS && st != ERROR_MORE_DATA) return;
+    for (ULONG i = 0; i < n && i < all.size(); i++) {
+        const wchar_t* name = all[i].name;
+        ULONG lost = all[i].p.EventsLost, rt = all[i].p.RealTimeBuffersLost;
+        if (list && (lost || rt))
+            say("ETW session \"%ls\": %lu events, %lu real-time buffers lost", name, (unsigned long)lost, (unsigned long)rt);
+        if (_wcsnicmp(name, L"hwinfo", 6) != 0 || hwinfo_runs()) continue;
+        ULONG r = StopNamedTraceSession(name);
+        say("ETW: session \"%ls\" was left behind by a killed HWiNFO, ended (%lu)", name, (unsigned long)r);
+    }
+}
+
 ULONG open_trace(std::shared_ptr<trace_t>& out)
 {
+    end_orphans(false);
     StopNamedTraceSession(kSession);   // stale session of an earlier run
     std::shared_ptr<trace_t> t;
     ULONG st = ERROR_SUCCESS;
@@ -246,6 +291,7 @@ void watch()
                 lost, (unsigned long)st.mEtwBuffersInUse, (unsigned long)st.mEtwTotalBuffers);
             g_lost_before += lost;
             g_trouble_until = now + 12000;
+            end_orphans(true);
             auto old = g_trace;
             g_trace.reset();
             close_trace(old);

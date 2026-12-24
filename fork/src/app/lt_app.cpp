@@ -1143,7 +1143,8 @@ static void overlay_main()
 
         // Outside games Windows offers no frame rate to measure: show "-".
         // Values only change twice a second there, so redraw at that rate.
-        lt_no_fps = false;   // user prefers "0" + flat graph on the desktop
+        // User prefers "0" + flat graph on the desktop. While frames cannot be counted, "-" instead of a wrong 0.
+        lt_no_fps = !tgt.desktop && lt_etw::troubled();
         if (tgt.desktop && now - last_desktop_draw < 500) {
             Sleep(10);
             continue;
