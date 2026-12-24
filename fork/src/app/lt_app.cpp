@@ -43,6 +43,7 @@
 #include "../cpu.h"
 #include "../gpu.h"
 #include "lt_etw.h"
+#include "game_detect.h"
 #include "frame_pacer.h"
 #include "../fps_metrics.h"
 
@@ -388,24 +389,7 @@ static void save_bypass()
 // ===========================================================================
 // Game detection
 // ===========================================================================
-static const wchar_t* kNotGames[] = {
-    L"explorer.exe", L"dwm.exe", L"ltmangohudwindows.exe", L"applicationframehost.exe",
-    L"systemsettings.exe", L"searchhost.exe", L"searchapp.exe", L"startmenuexperiencehost.exe",
-    L"shellexperiencehost.exe", L"textinputhost.exe", L"lockapp.exe", L"taskmgr.exe",
-    L"chrome.exe", L"msedge.exe", L"firefox.exe", L"opera.exe", L"brave.exe", L"vivaldi.exe",
-    L"iexplore.exe", L"msedgewebview2.exe", L"arc.exe", L"thorium.exe", L"zen.exe", L"floorp.exe",
-    L"steam.exe", L"steamwebhelper.exe", L"epicgameslauncher.exe", L"epicwebhelper.exe",
-    L"galaxyclient.exe", L"battle.net.exe", L"eadesktop.exe", L"upc.exe", L"ubisoftconnect.exe",
-    L"playnite.desktopapp.exe", L"playnite.fullscreenapp.exe", L"heroic.exe", L"xboxpcapp.exe",
-    L"discord.exe", L"spotify.exe", L"teams.exe", L"ms-teams.exe", L"slack.exe", L"zoom.exe",
-    L"whatsapp.exe", L"telegram.exe", L"signal.exe", L"code.exe", L"devenv.exe", L"obs64.exe",
-    L"vlc.exe", L"mpv.exe", L"mpc-hc64.exe", L"mpc-be64.exe", L"potplayermini64.exe",
-    L"wmplayer.exe", L"video.ui.exe", L"microsoft.media.player.exe", L"photos.exe",
-    L"winword.exe", L"excel.exe", L"powerpnt.exe", L"outlook.exe", L"olk.exe", L"onenote.exe",
-    L"acrobat.exe", L"acrord32.exe", L"windowsterminal.exe", L"cmd.exe", L"powershell.exe",
-    L"pwsh.exe", L"conhost.exe", L"notepad.exe", L"mspaint.exe", L"nvidia app.exe",
-    L"radeonsoftware.exe", L"msiafterburner.exe", L"rtss.exe",
-};
+// (Which program is a game: game_detect.h.)
 
 // Exe names come from a process snapshot, so no handle to the game is needed
 // (anti-cheat protected games refuse handles).
@@ -545,13 +529,6 @@ static bool is_bypassed(DWORD pid)
     return false;
 }
 
-static bool is_not_game(const std::wstring& name)
-{
-    for (auto n : kNotGames)
-        if (name == n) return true;
-    return false;
-}
-
 static DWORD find_dwm_pid()
 {
     static DWORD cached = 0;
@@ -680,10 +657,12 @@ static target_t pick_target_impl(HWND own_overlay)
     if (fg && fg != own_overlay && fg_pid != GetCurrentProcessId() && IsWindowVisible(fg) && !IsIconic(fg)) {
         std::wstring name = process_name(fg_pid);
         int presents = lt_etw::presents_last_second(fg_pid);
-        if (!is_not_game(name) && (presents >= 10 || held || (sticky && presents > 0) || (sticky && now - sticky_seen < 3000))) {
-            RECT wr;
-            GetWindowRect(fg, &wr);
-            bool fullscreen = wr.left <= mon.left && wr.top <= mon.top && wr.right >= mon.right && wr.bottom >= mon.bottom;
+        RECT wr = {};
+        GetWindowRect(fg, &wr);
+        bool fullscreen = wr.left <= mon.left && wr.top <= mon.top && wr.right >= mon.right && wr.bottom >= mon.bottom;
+        // A game that was recognized once stays one while it is in front.
+        bool known = held || (sticky && (presents > 0 || now - sticky_seen < 3000));
+        if (game_detect::is_game(fg, fg_pid, name, process_path(fg_pid), presents, fullscreen, now) || known) {
             if (fullscreen) {
                 is_game = true;
             } else {
