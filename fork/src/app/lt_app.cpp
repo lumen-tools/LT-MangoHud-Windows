@@ -596,7 +596,7 @@ static target_t pick_target(HWND own_overlay)
     static ULONGLONG last_game = 0;
     HWND fg = GetForegroundWindow();
     DWORD fg_pid = 0;
-    if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+    if (fg) fg_pid = game_detect::program_of(fg);
     wchar_t cls[64] = {};
     if (fg) GetClassNameW(fg, cls, 64);
     bool ours_or_shell = fg_pid == GetCurrentProcessId() ||
@@ -618,7 +618,7 @@ static target_t pick_target_impl(HWND own_overlay)
     target_t t;
     HWND fg = GetForegroundWindow();
     DWORD fg_pid = 0;
-    if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+    if (fg) fg_pid = game_detect::program_of(fg);
 
     RECT mon = {};
     HMONITOR hm = MonitorFromWindow(fg ? fg : GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
@@ -668,9 +668,10 @@ static target_t pick_target_impl(HWND own_overlay)
             } else {
                 // Windowed game: use its client area.
                 RECT cr;
-                GetClientRect(fg, &cr);
+                HWND area = game_detect::content_window(fg);
+                GetClientRect(area, &cr);
                 POINT tl = { cr.left, cr.top };
-                ClientToScreen(fg, &tl);
+                ClientToScreen(area, &tl);
                 int w = cr.right - cr.left, h = cr.bottom - cr.top;
                 if (w >= 640 && h >= 400) {
                     is_game = true;
