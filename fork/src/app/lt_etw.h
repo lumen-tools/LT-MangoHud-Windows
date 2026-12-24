@@ -27,4 +27,8 @@ std::vector<uint64_t> drain(DWORD pid, bool* shown = nullptr);
 // Events Windows dropped because the buffers were full (since start).
 unsigned long events_lost();
 
+// True while frames cannot be counted because the ETW session hangs or is being started again: a game that was seen
+// before is then still a game.
+bool troubled();
+
 }

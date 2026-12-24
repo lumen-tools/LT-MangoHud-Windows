@@ -15,9 +15,14 @@
 #include <memory>
 #include <unordered_map>
 #include <vector>
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
 
 #include "presentmon/PresentData/PresentMonTraceConsumer.hpp"
 #include "presentmon/PresentData/PresentMonTraceSession.hpp"
+
+extern void (*lt_log_hook)(const char*);
 
 static const wchar_t* kSession = L"LTMangoHudWindowsTrace";
 
@@ -40,11 +45,23 @@ struct proc_t {
 
 std::mutex g_mtx;
 std::unordered_map<DWORD, proc_t> g_procs;
-std::unique_ptr<PMTraceConsumer> g_consumer;
-std::unique_ptr<PMTraceSession> g_pm;
-std::thread g_thread;
-std::thread g_pump_thread;
+
+// One trace session with its threads. The threads hold it too: one that hangs can be left behind while a new session
+// takes over (see watch()).
+struct trace_t {
+    PMTraceConsumer consumer;
+    PMTraceSession pm;
+    std::atomic<bool> run{true};
+    std::atomic<bool> pump_done{false}, trace_done{false};
+    std::atomic<DWORD> trace_tid{0};
+    std::atomic<ULONGLONG> last_present{0};   // when the last present came through (ms)
+};
+std::shared_ptr<trace_t> g_trace;             // under g_ctl
+std::mutex g_ctl;                             // start, stop and restart
+std::thread g_watch_thread;
 std::atomic<bool> g_running{false};
+std::atomic<ULONGLONG> g_trouble_until{0};
+std::atomic<unsigned long> g_lost_before{0};  // events lost by earlier sessions
 double g_ns_per_tick = 0;
 
 void trim(std::deque<ULONGLONG>& d, ULONGLONG now)
@@ -102,17 +119,145 @@ void add_present(const PresentEvent& p, ULONGLONG now)
     trim(c.shown_ticks, now);
 }
 
-void pump()
+void pump(trace_t& t)
 {
     std::vector<std::shared_ptr<PresentEvent>> presents;
     std::vector<ProcessEvent> processes;
-    g_consumer->DequeuePresentEvents(presents);
-    g_consumer->DequeueProcessEvents(processes);   // not used; keeps the queue empty
+    t.consumer.DequeuePresentEvents(presents);
+    t.consumer.DequeueProcessEvents(processes);   // not used; keeps the queue empty
     if (presents.empty()) return;
     ULONGLONG now = GetTickCount64();
+    t.last_present = now;
     std::lock_guard<std::mutex> lk(g_mtx);
     for (const auto& p : presents)
         if (p) add_present(*p, now);
+}
+
+void say(const char* fmt, ...)
+{
+    if (!lt_log_hook) return;
+    char b[256];
+    va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
+    lt_log_hook(b);
+}
+
+ULONG open_trace(std::shared_ptr<trace_t>& out)
+{
+    StopNamedTraceSession(kSession);   // stale session of an earlier run
+    std::shared_ptr<trace_t> t;
+    ULONG st = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        t = std::make_shared<trace_t>();
+        t->consumer.mTrackDisplay = true;
+        t->pm.mPMConsumer = &t->consumer;
+        st = t->pm.Start(nullptr, kSession);
+        if (st != ERROR_ALREADY_EXISTS) break;
+        StopNamedTraceSession(kSession);
+    }
+    if (st != ERROR_SUCCESS) return st;
+    g_ns_per_tick = 1e9 / (double)t->pm.mTimestampFrequency.QuadPart;
+    t->last_present = GetTickCount64();
+
+    std::thread([t] {
+        lt_reserve_crash_stack();
+        t->trace_tid = GetCurrentThreadId();
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        TRACEHANDLE h = t->pm.mTraceHandle;
+        ProcessTrace(&h, 1, nullptr, nullptr);
+        t->trace_done = true;
+    }).detach();
+
+    // ETW delivers real-time events in batches (about once per second), which
+    // makes the frame-time graph jump. Flush often and hand the finished
+    // presents over right away - but not too often: every flush hands over one
+    // buffer per CPU core, and with thousands of them per second Windows runs
+    // out of buffers and drops events ("ETW: events lost", wrong frame rates).
+    std::thread([t] {
+        lt_reserve_crash_stack();
+        const TRACEHANDLE s = t->pm.mSessionHandle;
+        while (t->run) {
+            std::vector<char> buf(sizeof(EVENT_TRACE_PROPERTIES) + 1024, 0);
+            auto* p = (EVENT_TRACE_PROPERTIES*)buf.data();
+            p->Wnode.BufferSize = (ULONG)buf.size();
+            p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+            ControlTraceW(s, nullptr, p, EVENT_TRACE_CONTROL_FLUSH);
+            pump(*t);
+            Sleep(20);
+        }
+        t->pump_done = true;
+    }).detach();
+    out = t;
+    return ERROR_SUCCESS;
+}
+
+bool wait_for(const std::atomic<bool>& done, int ms)
+{
+    for (; !done && ms > 0; ms -= 10) Sleep(10);
+    return done;
+}
+
+// Ends a session. Never waits for a thread that hangs: it is left behind (at idle priority, so it takes no time from
+// the game) with the objects it uses.
+void close_trace(const std::shared_ptr<trace_t>& t)
+{
+    t->run = false;
+    bool pump_ok = wait_for(t->pump_done, 1000);
+    t->pm.Stop();
+    bool trace_ok = wait_for(t->trace_done, 2000);
+    if (!trace_ok)
+        if (HANDLE h = OpenThread(THREAD_SET_INFORMATION, FALSE, t->trace_tid)) {
+            SetThreadPriority(h, THREAD_PRIORITY_IDLE);
+            CloseHandle(h);
+        }
+    if (!pump_ok || !trace_ok)
+        say("ETW: reader thread hangs (%s)", trace_ok ? "pump" : "trace");
+}
+
+// Once a second: is the session still read? If its reader hangs or cannot keep up, Windows drops the events from then
+// on, no program seems to draw frames any more, and the overlay would stay hidden until LT MangoHud is restarted
+// (seen with Red Dead Redemption 2 and Lossless Scaling). Then the session is started again.
+void watch()
+{
+    unsigned long lost_before = 0;
+    int losing = 0, unread = 0;
+    ULONGLONG not_before = 0, pause = 15000;
+    std::shared_ptr<trace_t> seen;
+    while (g_running) {
+        for (int i = 0; i < 10 && g_running; i++) Sleep(100);
+        std::lock_guard<std::mutex> ctl(g_ctl);
+        if (!g_running) break;
+        ULONGLONG now = GetTickCount64();
+        if (!g_trace) {   // the last restart failed
+            if (now < not_before) continue;
+        } else {
+            EtwStatus st = {};
+            if (!g_trace->pm.QueryEtwStatus(&st)) continue;
+            unsigned long lost = st.mEtwEventsLost + st.mEtwBuffersLost;
+            if (g_trace != seen) { seen = g_trace; lost_before = lost; losing = unread = 0; continue; }
+            losing = lost - lost_before > 200 ? losing + 1 : 0;
+            lost_before = lost;
+            // Many full buffers while not one present comes through: the reader does not read.
+            bool silent = now - g_trace->last_present > 2000;
+            unread = (silent && st.mEtwBuffersInUse > 1000) || g_trace->trace_done ? unread + 1 : 0;
+            if (losing || unread) g_trouble_until = now + 4000;
+            if ((losing < 3 && unread < 2) || now < not_before) continue;
+            say("ETW: %s (%lu events lost, %lu of %lu buffers waiting), starting it again",
+                g_trace->trace_done ? "reader ended" : silent ? "nothing is read any more" : "reader cannot keep up",
+                lost, (unsigned long)st.mEtwBuffersInUse, (unsigned long)st.mEtwTotalBuffers);
+            g_lost_before += lost;
+            g_trouble_until = now + 12000;
+            auto old = g_trace;
+            g_trace.reset();
+            close_trace(old);
+            std::lock_guard<std::mutex> lk(g_mtx);
+            g_procs.clear();
+        }
+        ULONG st = open_trace(g_trace);
+        say(st == ERROR_SUCCESS ? "ETW: started again" : "ETW: could not be started again (%lu)", (unsigned long)st);
+        g_trouble_until = GetTickCount64() + 6000;
+        not_before = GetTickCount64() + pause;
+        pause = std::min<ULONGLONG>(pause * 2, 300000);   // never again and again in a row
+    }
 }
 } // namespace
 
@@ -120,60 +265,24 @@ namespace lt_etw {
 
 unsigned long events_lost()
 {
-    if (!g_running || !g_pm) return 0;
+    std::unique_lock<std::mutex> ctl(g_ctl, std::try_to_lock);
+    if (!ctl || !g_running || !g_trace) return g_lost_before;
     EtwStatus st = {};
-    if (!g_pm->QueryEtwStatus(&st)) return 0;
-    return st.mEtwEventsLost + st.mEtwBuffersLost;
+    if (!g_trace->pm.QueryEtwStatus(&st)) return g_lost_before;
+    return g_lost_before + st.mEtwEventsLost + st.mEtwBuffersLost;
 }
+
+bool troubled() { return GetTickCount64() < g_trouble_until; }
 
 start_result start()
 {
+    std::lock_guard<std::mutex> ctl(g_ctl);
     if (g_running) return start_result::ok;
-    StopNamedTraceSession(kSession);   // stale session of an earlier run
-
-    g_consumer = std::make_unique<PMTraceConsumer>();
-    g_consumer->mTrackDisplay = true;
-    g_pm = std::make_unique<PMTraceSession>();
-    g_pm->mPMConsumer = g_consumer.get();
-    ULONG st = g_pm->Start(nullptr, kSession);
-    if (st == ERROR_ALREADY_EXISTS) {
-        StopNamedTraceSession(kSession);
-        st = g_pm->Start(nullptr, kSession);
-    }
-    if (st != ERROR_SUCCESS) {
-        g_pm.reset();
-        g_consumer.reset();
+    ULONG st = open_trace(g_trace);
+    if (st != ERROR_SUCCESS)
         return st == ERROR_ACCESS_DENIED ? start_result::access_denied : start_result::failed;
-    }
-    g_ns_per_tick = 1e9 / (double)g_pm->mTimestampFrequency.QuadPart;
     g_running = true;
-
-    TRACEHANDLE th = g_pm->mTraceHandle;
-    g_thread = std::thread([th] {
-        lt_reserve_crash_stack();
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        TRACEHANDLE h = th;
-        ProcessTrace(&h, 1, nullptr, nullptr);
-    });
-
-    // ETW delivers real-time events in batches (about once per second), which
-    // makes the frame-time graph jump. Flush every few ms and hand the
-    // finished presents over right away.
-    g_pump_thread = std::thread([] {
-        lt_reserve_crash_stack();
-        while (g_running) {
-            TRACEHANDLE s = g_pm->mSessionHandle;
-            if (s) {
-                std::vector<char> buf(sizeof(EVENT_TRACE_PROPERTIES) + 1024, 0);
-                auto* p = (EVENT_TRACE_PROPERTIES*)buf.data();
-                p->Wnode.BufferSize = (ULONG)buf.size();
-                p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-                ControlTraceW(s, nullptr, p, EVENT_TRACE_CONTROL_FLUSH);
-            }
-            pump();
-            Sleep(8);
-        }
-    });
+    g_watch_thread = std::thread([] { lt_reserve_crash_stack(); watch(); });
     return start_result::ok;
 }
 
@@ -181,11 +290,10 @@ void stop()
 {
     if (!g_running) return;
     g_running = false;
-    if (g_pump_thread.joinable()) g_pump_thread.join();
-    g_pm->Stop();
-    if (g_thread.joinable()) g_thread.join();
-    g_pm.reset();
-    g_consumer.reset();
+    if (g_watch_thread.joinable()) g_watch_thread.join();
+    std::lock_guard<std::mutex> ctl(g_ctl);
+    if (g_trace) close_trace(g_trace);
+    g_trace.reset();
 }
 
 int presents_last_second(DWORD pid)

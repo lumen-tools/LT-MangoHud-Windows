@@ -654,6 +654,9 @@ static target_t pick_target_impl(HWND own_overlay)
     static ULONGLONG sticky_seen = 0;
     ULONGLONG now = GetTickCount64();
     bool sticky = fg_pid && fg_pid == sticky_pid && now - sticky_seen < 15000;
+    // Also when no frames of it are counted: under Lossless Scaling's picture Windows may not report the game's own
+    // frames as shown, and while the frame counting starts again there are none at all.
+    bool held = fg_pid && fg_pid == sticky_pid && (lt_etw::troubled() || find_ls_window(mon));
 
     // Program on the bypass list in front: no overlay at all, not even with
     // "Show always".
@@ -676,7 +679,7 @@ static target_t pick_target_impl(HWND own_overlay)
     if (fg && fg != own_overlay && fg_pid != GetCurrentProcessId() && IsWindowVisible(fg) && !IsIconic(fg)) {
         std::wstring name = process_name(fg_pid);
         int presents = lt_etw::presents_last_second(fg_pid);
-        if (!is_not_game(name) && (presents >= 10 || (sticky && presents > 0) || (sticky && now - sticky_seen < 3000))) {
+        if (!is_not_game(name) && (presents >= 10 || held || (sticky && presents > 0) || (sticky && now - sticky_seen < 3000))) {
             RECT wr;
             GetWindowRect(fg, &wr);
             bool fullscreen = wr.left <= mon.left && wr.top <= mon.top && wr.right >= mon.right && wr.bottom >= mon.bottom;
@@ -703,7 +706,7 @@ static target_t pick_target_impl(HWND own_overlay)
     }
 
     if (is_game) {
-        if (lt_etw::presents_last_second(fg_pid) > 0) { sticky_pid = fg_pid; sticky_seen = now; }
+        if (lt_etw::presents_last_second(fg_pid) > 0 || held) { sticky_pid = fg_pid; sticky_seen = now; }
         t.show = true;
         t.pid = fg_pid;
         t.rect = game_rect;

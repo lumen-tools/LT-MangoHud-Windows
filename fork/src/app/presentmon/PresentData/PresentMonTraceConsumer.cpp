@@ -2155,7 +2155,16 @@ void PMTraceConsumer::RemoveLostPresent(std::shared_ptr<PresentEvent> p)
             // Make ready for dequeue
             UpdateReadyCount(true);
         }
-        // If not waiting for Present_Stop, it should already be cleaned up properly
+        // If not waiting for Present_Stop, it should already be cleaned up properly.
+        // LT MangoHud: "should". Callers look the present up again after this call until they find another one, so one
+        // that is still in a map keeps the trace thread in an endless loop, and every later event is lost. Make sure.
+        else {
+            StopTrackingPresent(p);
+            for (auto ii = mPresentByThreadId.begin(); ii != mPresentByThreadId.end(); ) {
+                if (ii->second == p) ii = mPresentByThreadId.erase(ii);
+                else ++ii;
+            }
+        }
     }
     else {
         // Present is not completed yet - complete it normally
@@ -2178,9 +2187,13 @@ void PMTraceConsumer::CompletePresent(std::shared_ptr<PresentEvent> const& p)
     //
     // We handle this by throwing away all queued presents up to this point.
     if (!mHasCompletedAPresent && !p->IsLost) {
-        for (auto const& pr : mOrderedPresentsByProcessId) {
+        for (auto& pr : mOrderedPresentsByProcessId) {
             for (auto orderedPresents = &pr.second; !orderedPresents->empty(); ) {
-                RemoveLostPresent(orderedPresents->begin()->second);
+                auto first = orderedPresents->begin()->second;
+                RemoveLostPresent(first);
+                // LT MangoHud: never the same one twice (endless loop).
+                if (!orderedPresents->empty() && orderedPresents->begin()->second == first)
+                    orderedPresents->erase(orderedPresents->begin());
             }
         }
 
