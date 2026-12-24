@@ -41,6 +41,7 @@ struct chain_t {
 struct proc_t {
     std::unordered_map<uint64_t, chain_t> chains;   // by swap chain
     std::deque<ULONGLONG> ticks;                    // presents (ms) during the last second
+    std::deque<ULONGLONG> ticks_3d;                 // those not painted by the CPU
     ULONGLONG last_tick = 0;
 };
 
@@ -89,6 +90,9 @@ void add_present(const PresentEvent& p, ULONGLONG now)
     pr.last_tick = now;
     pr.ticks.push_back(now);
     trim(pr.ticks, now);
+    // Direct3D says so itself; OpenGL and Vulkan come as "other", and so does what the CPU has painted (GDI).
+    if (p.Runtime != Runtime::Other || p.PresentMode != PresentMode::Composed_Copy_CPU_GDI) pr.ticks_3d.push_back(now);
+    trim(pr.ticks_3d, now);
 
     chain_t& c = pr.chains[p.SwapChainAddress];
     c.last_tick = now;
@@ -349,6 +353,15 @@ int presents_last_second(DWORD pid)
     if (it == g_procs.end()) return 0;
     trim(it->second.ticks, GetTickCount64());
     return (int)it->second.ticks.size();
+}
+
+int frames_3d_last_second(DWORD pid)
+{
+    std::lock_guard<std::mutex> lk(g_mtx);
+    auto it = g_procs.find(pid);
+    if (it == g_procs.end()) return 0;
+    trim(it->second.ticks_3d, GetTickCount64());
+    return (int)it->second.ticks_3d.size();
 }
 
 std::vector<uint64_t> drain(DWORD pid, bool* shown)

@@ -662,7 +662,7 @@ static target_t pick_target_impl(HWND own_overlay)
         bool fullscreen = wr.left <= mon.left && wr.top <= mon.top && wr.right >= mon.right && wr.bottom >= mon.bottom;
         // A game that was recognized once stays one while it is in front.
         bool known = held || (sticky && (presents > 0 || now - sticky_seen < 3000));
-        if (game_detect::is_game(fg, fg_pid, name, process_path(fg_pid), presents, fullscreen, now) || known) {
+        if (game_detect::is_game(fg, fg_pid, name, process_path(fg_pid), lt_etw::frames_3d_last_second(fg_pid)) || known) {
             if (fullscreen) {
                 is_game = true;
             } else {
@@ -673,7 +673,7 @@ static target_t pick_target_impl(HWND own_overlay)
                 POINT tl = { cr.left, cr.top };
                 ClientToScreen(area, &tl);
                 int w = cr.right - cr.left, h = cr.bottom - cr.top;
-                if (w >= 640 && h >= 400) {
+                if (w > 0 && h > 0) {
                     is_game = true;
                     RECT client = { tl.x, tl.y, tl.x + w, tl.y + h };
                     // Maximized windows reach past the screen edges by their
