@@ -112,7 +112,8 @@ void BatteryStats::update()
     unsigned long cap_mwh = 0;
     bool discharging = false;
     bool have = query_batteries(rate_mw, cap_mwh, discharging);
-    bool on_battery = sps.ACLineStatus == 0 || (have && discharging);
+    // Plugged in and full, a battery can still report a few hundredths of a watt: not on battery (it showed 99:59).
+    bool on_battery = sps.ACLineStatus == 0 || (have && discharging && (rate_mw <= -1000 || rate_mw >= 1000));
 
     if (on_battery) {
         current_status = "Discharging";
