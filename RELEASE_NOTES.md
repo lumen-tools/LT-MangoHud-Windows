@@ -1,4 +1,3 @@
-## What's new in 2.1.0
+## What's new in 2.1.1
 
-- **Works on AMD graphics.** On PCs and handhelds with an AMD GPU (Legion Go S and others) the overlay closed itself right after its start: AMD's library reports its vendor number in another notation on Windows than expected, was taken for something else, and was used once more after it had been released.
-- **The bar (level 2) keeps its height.** When a value came in, such as the remaining battery time, it went to a second row for a moment, and the dark background grew.
+- **No remaining battery time while plugged in with a full battery.** A full battery on the charger can report a draw of a few hundredths of a watt; the overlay took that for running on battery and could show 99:59. Below 1 W it shows the plug.
