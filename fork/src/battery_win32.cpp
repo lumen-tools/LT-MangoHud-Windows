@@ -125,8 +125,8 @@ void BatteryStats::update()
 
         // Not Windows' own estimate (BatteryLifeTime): it follows a change of the load slowly. It is only used
         // when the battery does not report its capacity or its power draw.
-        // Right after unplugging, the battery can still report the charging power for a moment: not counted.
-        float draw = average_draw(discharging ? watts : 0.f);
+        // Right after unplugging, the battery can still report the charging power or next to nothing (99:59) for a moment: not counted.
+        float draw = average_draw(discharging && watts >= 1.f ? watts : 0.f);
         if (cap_mwh > 0 && draw > 0.f)
             remaining_time = std::min((float)cap_mwh / 1000.f / draw, 5999.f / 60.f); // at most 99:59
         else if (sps.BatteryLifeTime != (DWORD)-1)

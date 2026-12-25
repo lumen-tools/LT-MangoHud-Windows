@@ -1268,6 +1268,7 @@ void HudElements::battery(){
                     minutes *= 60;
                     char time_buffer[32];
                     snprintf(time_buffer, sizeof(time_buffer), "%02d:%02d", static_cast<int>(hours), static_cast<int>(minutes));
+                    if (Battery_Stats.remaining_time <= 0.f) time_buffer[0] = 0; // not known yet: empty, not 00:00
 
                     if (!HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_horizontal] && !HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_hud_compact]){
                         ImGui::TableNextRow();
