@@ -590,6 +590,29 @@ static HWND find_ls_window(const RECT& game)
     return f.found;
 }
 
+// WinGlass's window while it shades the screen at the game (topmost only while it works). It captures the desktop, the
+// overlay included: the overlay's shaded copy would shine through its see-through background.
+struct shader_find { RECT game; bool found; };
+static BOOL CALLBACK shader_enum(HWND w, LPARAM lp)
+{
+    shader_find* f = (shader_find*)lp;
+    if (!IsWindowVisible(w) || !(GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOPMOST)) return TRUE;
+    RECT r, both;
+    if (!GetWindowRect(w, &r) || !IntersectRect(&both, &r, &f->game)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (process_name(pid) != L"winglass.exe") return TRUE;
+    f->found = true;
+    return FALSE;
+}
+
+static bool shader_over(const RECT& game)
+{
+    shader_find f = { game, false };
+    EnumWindows(shader_enum, (LPARAM)&f);
+    return f.found;
+}
+
 static target_t pick_target(HWND own_overlay)
 {
     static target_t last;
@@ -996,6 +1019,7 @@ static void overlay_main()
 
     bool visible = false;
     HWND ls_wnd = nullptr;   // Lossless Scaling's window while it scales the game
+    bool shader = false;     // WinGlass shades the game or the desktop
     bool cpu_failed = false; // WARP could not be used: stay on the GPU
     int ow = 0, oh = 0;   // overlay window size: only the HUD's area, not the whole game
     RECT cur = {};
@@ -1059,10 +1083,13 @@ static void overlay_main()
             // a new game frame: wrong base frame rate and uneven pacing.
             // Only then, so screenshots and recordings still show it.
             HWND ls = (tgt.show && !tgt.desktop) ? find_ls_window(tgt.rect) : nullptr;
-            if (ls != ls_wnd) {
+            // The same while WinGlass is on, however the overlay is drawn: it must not be shaded.
+            bool sg = tgt.show && shader_over(tgt.rect);
+            if (ls != ls_wnd || sg != shader) {
                 ls_wnd = ls;
-                BOOL ok = SetWindowDisplayAffinity(gfx.hwnd, (ls && !gfx.cpu) ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
-                log_line(L"Lossless Scaling %ls (capture exclusion %ls)", ls ? L"scaling" : L"not scaling",
+                shader = sg;
+                BOOL ok = SetWindowDisplayAffinity(gfx.hwnd, ((ls && !gfx.cpu) || sg) ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
+                log_line(L"Lossless Scaling %ls, WinGlass %ls (capture exclusion %ls)", ls ? L"scaling" : L"not scaling", sg ? L"on" : L"off",
                          ok ? L"ok" : L"failed");
                 last_topmost = 0;
             }
@@ -1090,7 +1117,7 @@ static void overlay_main()
                 log_line(L"overlay drawn on the %ls", gfx.cpu ? L"CPU" : L"GPU");
             }
             ImGui_ImplDX11_Init(gfx.dev, gfx.ctx);
-            SetWindowDisplayAffinity(gfx.hwnd, (ls_wnd && !gfx.cpu) ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
+            SetWindowDisplayAffinity(gfx.hwnd, ((ls_wnd && !gfx.cpu) || shader) ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : WDA_NONE);
             visible = false;   // show and place the new window below
         }
 
